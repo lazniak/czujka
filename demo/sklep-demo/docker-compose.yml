@@ -1,0 +1,17 @@
+services:
+  sklep:
+    build: .
+    privileged: true
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+  baza:
+    image: postgres:latest
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "0.0.0.0:5432:5432"
+  cache:
+    image: redis:5
+    network_mode: host

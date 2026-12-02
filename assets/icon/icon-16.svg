@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <title>Czujka 16</title>
+  <path d="M0 0L12 0L16 2.31L16 16L0 16Z" fill="#0A0A0C"/>
+  <path d="M2 14L2 11A3 3 0 0 1 5 14Z" fill="#FFFFFF"/>
+  <path d="M2 7A7 7 0 0 1 9 14" fill="none" stroke="#FFFFFF" stroke-width="2"/>
+  <path d="M2 3A11 11 0 0 1 13 14" fill="none" stroke="#FFFFFF" stroke-width="2"/>
+  <circle cx="9.78" cy="6.22" r="3" fill="#0A0A0C"/>
+  <circle cx="9.78" cy="6.22" r="2" fill="#D1AE53"/>
+</svg>

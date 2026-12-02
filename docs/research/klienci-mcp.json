@@ -1,0 +1,669 @@
+[
+  {
+    "id": "claude-code",
+    "name": "Claude Code",
+    "vendor": "Anthropic",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.claude.json (user/local scope; Windows path inferred)",
+      "linux": "~/.claude.json",
+      "macos": "~/.claude.json",
+      "project": ".mcp.json"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "claude mcp add --transport http czujka http://127.0.0.1:47650/mcp --scope user | claude mcp add --transport stdio czujka --scope user -- czujka mcp",
+    "instructionsFile": "CLAUDE.md (./CLAUDE.md, ./.claude/CLAUDE.md, ~/.claude/CLAUDE.md); also reads AGENTS.md; .claude/rules/",
+    "skills": "Skills: ~/.claude/skills/<name>/SKILL.md, .claude/skills/<name>/SKILL.md, plugin skills/. Frontmatter name, description (+when_to_use, truncated at 1536 chars together), allowed-tools, disable-model-invocation, paths. Hooks: hooks key in ~/.claude/settings.json | .claude/settings.json | .claude/settings.local.json; PostToolUse matcher 'Edit|Write' or 'mcp__czujka__.*'; handler types command, mcp_tool, http; exit 2 shows stderr to Claude.",
+    "limits": "Result limit default 25000 tokens (MAX_MCP_OUTPUT_TOKENS), warning above 10000, text >50000 chars saved to file (per-tool _meta anthropic/maxResultSizeChars up to 500000); tool descriptions and server instructions cut at 4096 chars (16384 via tool search); no fixed tool cap (tool search on by default); SSE deprecated; type required when url present; tool names mcp__<server>__<tool>",
+    "sourceUrls": [
+      "https://code.claude.com/docs/en/mcp",
+      "https://code.claude.com/docs/en/skills",
+      "https://code.claude.com/docs/en/hooks",
+      "https://code.claude.com/docs/en/memory"
+    ],
+    "confidence": "PEWNE (Windows path WTORNE)"
+  },
+  {
+    "id": "claude-desktop",
+    "name": "Claude Desktop",
+    "vendor": "Anthropic",
+    "transports": ["stdio"],
+    "configFiles": {
+      "windows": "%APPDATA%\\Claude\\claude_desktop_config.json",
+      "linux": "~/.config/Claude/claude_desktop_config.json",
+      "macos": "~/Library/Application Support/Claude/claude_desktop_config.json",
+      "project": null
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": null,
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": null,
+    "skills": "Desktop Extensions (.mcpb) not verified in this session",
+    "limits": "Official page documents only stdio entries in the file; remote HTTP servers go through Connectors UI (not verified for http://127.0.0.1). Full app restart required after edit. Windows: if ENOENT on ${APPDATA}, add APPDATA to env; npx needs global npm. Logs %APPDATA%\\Claude\\logs\\mcp*.log. Use czujka mcp stdio bridge.",
+    "sourceUrls": ["https://modelcontextprotocol.io/docs/develop/connect-local-servers"],
+    "confidence": "PEWNE (paths, stdio); WTORNE (HTTP via Connectors)"
+  },
+  {
+    "id": "codex",
+    "name": "OpenAI Codex (CLI, IDE extension, desktop app)",
+    "vendor": "OpenAI",
+    "transports": ["stdio", "http"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.codex\\config.toml (or CODEX_HOME; inferred)",
+      "linux": "~/.codex/config.toml",
+      "macos": "~/.codex/config.toml",
+      "project": ".codex/config.toml (trusted projects only)"
+    },
+    "format": "TOML",
+    "serversKey": "[mcp_servers.<name>]",
+    "httpExample": "[mcp_servers.czujka]\nurl = \"http://127.0.0.1:47650/mcp\"",
+    "stdioExample": "[mcp_servers.czujka]\ncommand = \"czujka\"\nargs = [\"mcp\"]",
+    "cliAdd": "codex mcp add czujka -- czujka mcp (stdio; HTTP documented via TOML)",
+    "instructionsFile": "AGENTS.md (~/.codex/AGENTS.md or AGENTS.override.md, then project root downward; project_doc_max_bytes 32 KiB)",
+    "skills": "not verified in this session",
+    "limits": "CLI, IDE extension and ChatGPT desktop share the config. startup_timeout_sec 10, tool_timeout_sec 60; enabled_tools/disabled_tools; http auth default 'oauth' (test against a no-auth local server); first 512 chars of server instructions should be self-contained",
+    "sourceUrls": [
+      "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+      "https://learn.chatgpt.com/docs/agent-configuration/agents-md"
+    ],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "opencode",
+    "name": "opencode",
+    "vendor": "sst / Anomaly",
+    "transports": ["stdio", "http"],
+    "configFiles": {
+      "windows": "not stated on docs page (opencode config dir under user profile; unverified)",
+      "linux": "~/.config/opencode/opencode.json (unverified; opencode mcp add --global writes global config)",
+      "macos": "~/.config/opencode/opencode.json (unverified)",
+      "project": "opencode.jsonc"
+    },
+    "format": "JSON/JSONC",
+    "serversKey": "mcp.servers (current docs); older/forked schema uses flat mcp.<name> with enabled (see kilo-code)",
+    "httpExample": "{\"mcp\":{\"servers\":{\"czujka\":{\"type\":\"remote\",\"url\":\"http://127.0.0.1:47650/mcp\"}}}}",
+    "stdioExample": "{\"mcp\":{\"servers\":{\"czujka\":{\"type\":\"local\",\"command\":[\"czujka\",\"mcp\"]}}}}",
+    "cliAdd": "opencode mcp add czujka --url http://127.0.0.1:47650/mcp | opencode mcp add czujka -- czujka mcp (--global, --env, --header)",
+    "instructionsFile": "AGENTS.md (not mentioned on MCP page; unverified)",
+    "skills": null,
+    "limits": "Fields: type local|remote, command array, environment, url, headers, oauth, disabled (not enabled), timeout, protocol auto|legacy|2026-07-28, codemode, pool. No numeric tool limit; context-cost warning. Prefer generating entries via opencode mcp add because schema differs between versions.",
+    "sourceUrls": ["https://opencode.ai/docs/mcp-servers/"],
+    "confidence": "PEWNE (page content), schema-version risk; global paths NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "cursor",
+    "name": "Cursor",
+    "vendor": "Anysphere",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.cursor\\mcp.json (inferred)",
+      "linux": "~/.cursor/mcp.json",
+      "macos": "~/.cursor/mcp.json",
+      "project": ".cursor/mcp.json"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": ".cursor/rules/*.mdc and AGENTS.md (not stated on MCP page; unverified)",
+    "skills": ".cursor/skills read by Crush; Cursor own skills unverified",
+    "limits": "Interpolation ${env:NAME}, ${userHome}, ${workspaceFolder}; stdio fields type, command, args, env, envFile; static OAuth via auth object; tool approval required by default; Cloud Agents do not read the global file nor reach localhost; ~40 tool limit UNVERIFIED. Docs URL cursor.com/docs/mcp redirects (308) to docs.grok.com/build/agents-window/mcp.",
+    "sourceUrls": ["https://docs.grok.com/build/agents-window/mcp"],
+    "confidence": "PEWNE (config, via redirect host); rules NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "vscode-copilot",
+    "name": "VS Code + GitHub Copilot (agent mode)",
+    "vendor": "Microsoft / GitHub",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "user profile mcp.json (open via 'MCP: Open User Configuration'); native Copilot: %USERPROFILE%\\.copilot\\mcp-config.json",
+      "linux": "user profile mcp.json; ~/.copilot/mcp-config.json",
+      "macos": "user profile mcp.json; ~/.copilot/mcp-config.json",
+      "project": ".vscode/mcp.json (servers) ; .mcp.json (mcpServers, native Copilot)"
+    },
+    "format": "JSON",
+    "serversKey": "servers (editor format; to be removed Feb 2027 per docs) / mcpServers (native Copilot .mcp.json, mcp-config.json)",
+    "httpExample": "{\"servers\":{\"czujka\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"servers\":{\"czujka\":{\"type\":\"stdio\",\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "code --add-mcp '{\"name\":\"czujka\",\"type\":\"http\",\"url\":\"http://127.0.0.1:47650/mcp\"}'",
+    "instructionsFile": ".github/copilot-instructions.md, AGENTS.md, .instructions.md (not on MCP pages; unverified)",
+    "skills": null,
+    "limits": "Variables ${workspaceFolder}, ${input:id}, ${env:NAME}; inputs array; sandbox (stdio, macOS/Linux); dev watch/debug; 128 tool limit UNVERIFIED; org policy can restrict servers; supports unix:// and pipe:// URLs",
+    "sourceUrls": [
+      "https://code.visualstudio.com/docs/agents/reference/mcp-configuration",
+      "https://code.visualstudio.com/docs/copilot/customization/mcp-servers"
+    ],
+    "confidence": "PEWNE (formats), WTORNE (OS paths, instructions files)"
+  },
+  {
+    "id": "gemini-cli",
+    "name": "Gemini CLI",
+    "vendor": "Google",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.gemini\\settings.json (inferred)",
+      "linux": "~/.gemini/settings.json",
+      "macos": "~/.gemini/settings.json",
+      "project": ".gemini/settings.json"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"httpUrl\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "gemini mcp add --transport http czujka http://127.0.0.1:47650/mcp | gemini mcp add czujka czujka mcp",
+    "instructionsFile": "GEMINI.md (~/.gemini/GEMINI.md, workspace, JIT); settings context.fileName: [\"AGENTS.md\",\"GEMINI.md\"] to also read AGENTS.md",
+    "skills": null,
+    "limits": "No type field: transport inferred (command=stdio, url=SSE, httpUrl=Streamable HTTP). timeout default 600000 ms; trust, includeTools, excludeTools. Tool names with bad chars become _; names >63 chars truncated in the middle; FQN mcp_{server}_{tool}; server name must not contain underscore. Prompts available as slash commands.",
+    "sourceUrls": [
+      "https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md",
+      "https://geminicli.com/docs/cli/gemini-md/"
+    ],
+    "confidence": "PEWNE (Windows path WTORNE)"
+  },
+  {
+    "id": "windsurf-devin",
+    "name": "Windsurf (now Devin Desktop)",
+    "vendor": "Cognition",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%APPDATA%\\devin\\mcp_config.json",
+      "linux": "~/.config/devin/mcp_config.json",
+      "macos": "~/.config/devin/mcp_config.json",
+      "project": ".devin/mcp_config.json (local override .devin/mcp_config.local.json)"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\",\"transport\":\"http\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": "AGENTS.md, AGENTS.local.md, .devin/rules/*.md, .devin/global_rules.md; legacy imported: .windsurf/rules/*.md, .windsurfrules",
+    "skills": "skills mentioned (legacy .windsurf paths imported); details unverified",
+    "limits": "Remote fields url, transport http|sse, headers, oauthClientId, oauthClientSecret, oauthResource, oauthScopes, disabled, disabledTools. Old Windsurf path ~/.codeium/windsurf/mcp_config.json with serverUrl and 100-tool limit UNVERIFIED on the new docs. docs.windsurf.com redirects to docs.devin.ai.",
+    "sourceUrls": [
+      "https://docs.devin.ai/desktop/cascade/mcp",
+      "https://docs.devin.ai/cli/extensibility/mcp/configuration.md"
+    ],
+    "confidence": "PEWNE (new paths); stare sciezki NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "zed",
+    "name": "Zed",
+    "vendor": "Zed Industries",
+    "transports": ["stdio", "http"],
+    "configFiles": {
+      "windows": "%APPDATA%\\Zed\\settings.json (unverified; open via 'zed: open settings file')",
+      "linux": "~/.config/zed/settings.json (unverified)",
+      "macos": "~/.config/zed/settings.json (unverified)",
+      "project": ".zed/settings.json"
+    },
+    "format": "JSON",
+    "serversKey": "context_servers",
+    "httpExample": "{\"context_servers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"context_servers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"],\"env\":{}}}}",
+    "cliAdd": null,
+    "instructionsFile": ".rules, AGENTS.md (unverified)",
+    "skills": null,
+    "limits": "Supports tools and prompts, list_changed; no discovery, sampling, elicitation yet. OAuth prompt when remote server has no Authorization header. Permissions agent.tool_permissions with keys mcp:<server>:<tool>.",
+    "sourceUrls": ["https://zed.dev/docs/ai/mcp"],
+    "confidence": "PEWNE (format); sciezki OS WTORNE"
+  },
+  {
+    "id": "cline",
+    "name": "Cline",
+    "vendor": "Cline",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%APPDATA%\\Code\\User\\globalStorage\\saoudrizwan.claude-dev\\settings\\cline_mcp_settings.json (VS Code ext; secondary sources)",
+      "linux": "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json (secondary sources); CLI ~/.cline/data/settings/cline_mcp_settings.json",
+      "macos": "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json (inferred); CLI ~/.cline/data/settings/cline_mcp_settings.json",
+      "project": null
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"type\":\"streamableHttp\",\"url\":\"http://127.0.0.1:47650/mcp\",\"disabled\":false,\"autoApprove\":[]}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"],\"disabled\":false,\"autoApprove\":[]}}}",
+    "cliAdd": null,
+    "instructionsFile": ".clinerules, AGENTS.md (unverified)",
+    "skills": null,
+    "limits": "Remote type is camelCase 'streamableHttp'; omitting type defaults to legacy SSE; autoApprove (not alwaysAllow); CLI path override env CLINE_MCP_SETTINGS_PATH; malformed JSON disables all tools",
+    "sourceUrls": [
+      "https://docs.cline.bot/mcp/configuring-mcp-servers",
+      "https://www.fast.io/resources/cline-vs-code-extension-mcp.md"
+    ],
+    "confidence": "PEWNE (format, CLI path); WTORNE (VS Code paths)"
+  },
+  {
+    "id": "roo-code",
+    "name": "Roo Code",
+    "vendor": "Roo Code Inc.",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "mcp_settings.json in extension global storage (path not stated; use 'Edit Global MCP')",
+      "linux": "mcp_settings.json in extension global storage (not stated)",
+      "macos": "mcp_settings.json in extension global storage (not stated)",
+      "project": ".roo/mcp.json (wins over global on same name)"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"type\":\"streamable-http\",\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": ".roo/rules, AGENTS.md (unverified)",
+    "skills": null,
+    "limits": "type REQUIRED for url servers (streamable-http | sse), missing = error; alwaysAllow, disabled, disabledTools, timeout 1-3600 s (default 60), watchPaths for stdio. Project maintenance status not verified.",
+    "sourceUrls": ["https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo"],
+    "confidence": "PEWNE (format); sciezki globalne NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "kilo-code",
+    "name": "Kilo Code",
+    "vendor": "Kilo",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.config\\kilo\\kilo.jsonc (inferred)",
+      "linux": "~/.config/kilo/kilo.jsonc (or kilo.json)",
+      "macos": "~/.config/kilo/kilo.jsonc",
+      "project": "kilo.jsonc | kilo.json | .kilo/kilo.jsonc | .kilo/kilo.json (project overrides global)"
+    },
+    "format": "JSON/JSONC",
+    "serversKey": "mcp",
+    "httpExample": "{\"mcp\":{\"czujka\":{\"type\":\"remote\",\"url\":\"http://127.0.0.1:47650/mcp\",\"enabled\":true}}}",
+    "stdioExample": "{\"mcp\":{\"czujka\":{\"type\":\"local\",\"command\":[\"czujka\",\"mcp\"],\"enabled\":true}}}",
+    "cliAdd": null,
+    "instructionsFile": "AGENTS.md (unverified)",
+    "skills": null,
+    "limits": "remote tries Streamable HTTP then SSE; timeout ms (10 s local, 15 s remote); oauth:false disables OAuth; permissions key {server}_{tool} with wildcards; older mcp_settings.json/.kilocode/mcp.json not mentioned on current page",
+    "sourceUrls": ["https://kilo.ai/docs/automate/mcp/using-in-kilo-code"],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "continue",
+    "name": "Continue",
+    "vendor": "Continue",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "workspace-relative .continue/mcpServers/",
+      "linux": "workspace-relative .continue/mcpServers/",
+      "macos": "workspace-relative .continue/mcpServers/",
+      "project": ".continue/mcpServers/*.yaml (or JSON in Claude Desktop/Cursor/Cline format)"
+    },
+    "format": "YAML (JSON also accepted in mcpServers folder)",
+    "serversKey": "mcpServers (list)",
+    "httpExample": "name: Czujka\nversion: 0.0.1\nschema: v1\nmcpServers:\n  - name: czujka\n    type: streamable-http\n    url: http://127.0.0.1:47650/mcp",
+    "stdioExample": "name: Czujka\nversion: 0.0.1\nschema: v1\nmcpServers:\n  - name: czujka\n    type: stdio\n    command: czujka\n    args: [mcp]",
+    "cliAdd": null,
+    "instructionsFile": ".continue/rules (unverified)",
+    "skills": null,
+    "limits": "MCP works only in agent mode; secrets via ${{ secrets.NAME }}",
+    "sourceUrls": ["https://docs.continue.dev/customize/deep-dives/mcp"],
+    "confidence": "PEWNE (config); rules NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "goose",
+    "name": "Goose",
+    "vendor": "Block (aaif-goose)",
+    "transports": ["stdio", "http"],
+    "configFiles": {
+      "windows": "%APPDATA%\\Block\\goose\\config\\config.yaml (secondary source)",
+      "linux": "~/.config/goose/config.yaml",
+      "macos": "~/.config/goose/config.yaml",
+      "project": null
+    },
+    "format": "YAML",
+    "serversKey": "extensions (map)",
+    "httpExample": "extensions:\n  czujka:\n    name: Czujka\n    type: streamable_http\n    uri: http://127.0.0.1:47650/mcp\n    enabled: true\n    timeout: 300",
+    "stdioExample": "extensions:\n  czujka:\n    name: Czujka\n    type: stdio\n    cmd: czujka\n    args: [mcp]\n    enabled: true\n    timeout: 300",
+    "cliAdd": "goose configure | goose session --with-extension \"czujka mcp\" | goose session --with-streamable-http-extension \"http://127.0.0.1:47650/mcp\"",
+    "instructionsFile": ".goosehints / AGENTS.md (unverified)",
+    "skills": null,
+    "limits": "SSE not supported; URL key is 'uri' per docs (one third-party guide uses 'url'); timeout in seconds (default 120 per secondary source); deeplink cmd limited to jbang, npx, uvx, goosed, docker; OAuth callback port GOOSE_OAUTH_CALLBACK_PORT",
+    "sourceUrls": [
+      "https://goose-docs.ai/docs/getting-started/using-extensions",
+      "https://deepwiki.com/block/goose/5.3-extension-types-and-configuration"
+    ],
+    "confidence": "PEWNE (macOS/Linux, YAML keys); WTORNE (Windows path)"
+  },
+  {
+    "id": "jetbrains-ai-assistant",
+    "name": "JetBrains AI Assistant",
+    "vendor": "JetBrains",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "UI: Settings | Tools | AI Assistant | Model Context Protocol (MCP); stored by IDE",
+      "linux": "same UI",
+      "macos": "same UI",
+      "project": "Level column: Global or Project"
+    },
+    "format": "JSON (pasted in dialog)",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": null,
+    "skills": null,
+    "limits": "Import from Claude button copies Claude Desktop servers; admins may block adding servers; templates show no env field",
+    "sourceUrls": ["https://www.jetbrains.com/help/ai-assistant/mcp.html"],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "junie",
+    "name": "Junie",
+    "vendor": "JetBrains",
+    "transports": [],
+    "configFiles": {
+      "windows": "NIEZWERYFIKOWANE",
+      "linux": "NIEZWERYFIKOWANE (recalled: ~/.junie/mcp/mcp.json)",
+      "macos": "NIEZWERYFIKOWANE",
+      "project": "NIEZWERYFIKOWANE (recalled: .junie/mcp/mcp.json)"
+    },
+    "format": "JSON (recalled)",
+    "serversKey": "mcpServers (recalled)",
+    "httpExample": null,
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": ".junie/guidelines.md or AGENTS.md (unverified)",
+    "skills": null,
+    "limits": "Junie docs page was not retrievable (redirect to junie.jetbrains.com/docs returned empty)",
+    "sourceUrls": ["https://junie.jetbrains.com/docs/"],
+    "confidence": "NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "kiro",
+    "name": "Kiro (IDE and CLI)",
+    "vendor": "AWS",
+    "transports": ["stdio", "http"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.kiro\\settings\\mcp.json (inferred)",
+      "linux": "~/.kiro/settings/mcp.json",
+      "macos": "~/.kiro/settings/mcp.json",
+      "project": ".kiro/settings/mcp.json (wins over user)"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "kiro-cli mcp add --name czujka --url http://127.0.0.1:47650/mcp (CLI >= 3.5.0, documented with --oauth-client-id)",
+    "instructionsFile": ".kiro/steering/*.md (steering; details on separate page, unverified)",
+    "skills": "hooks exist (separate page, unverified)",
+    "limits": "url must be HTTPS except localhost; env with ${VAR}; disabled, autoApprove ('*' = all), disabledTools, timeout (CLI only, ms); IDE and CLI share the user file",
+    "sourceUrls": [
+      "https://kiro.dev/docs/mcp/configuration/",
+      "https://kiro.dev/docs/cli/migrating-from-q/"
+    ],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "amazon-q-cli",
+    "name": "Amazon Q Developer CLI (legacy, replaced by Kiro CLI)",
+    "vendor": "AWS",
+    "transports": ["stdio"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.aws\\amazonq\\mcp.json (inferred)",
+      "linux": "~/.aws/amazonq/mcp.json",
+      "macos": "~/.aws/amazonq/mcp.json",
+      "project": ".amazonq/mcp.json"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": null,
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "q mcp add (legacy; recalled)",
+    "instructionsFile": ".amazonq/rules (recalled)",
+    "skills": null,
+    "limits": "Replaced by Kiro CLI (v1.20.0, 2025-11-17 per secondary source); old global file copied to ~/.kiro/settings/mcp.json on migration; AWS docs page returned no text",
+    "sourceUrls": [
+      "https://kiro.dev/docs/cli/migrating-from-q/",
+      "https://dev.classmethod.jp/articles/kiro-ga-announcement-kiro-cli/"
+    ],
+    "confidence": "WTORNE"
+  },
+  {
+    "id": "amp",
+    "name": "Amp",
+    "vendor": "Sourcegraph",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "not stated on page",
+      "linux": "~/.config/amp/settings.json",
+      "macos": "not stated on page (likely ~/.config/amp/settings.json)",
+      "project": ".amp/settings.json (needs approval: amp mcp approve <name>); flag --mcp-config"
+    },
+    "format": "JSON",
+    "serversKey": "amp.mcpServers",
+    "httpExample": "{\"amp.mcpServers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"amp.mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "amp mcp add czujka http://127.0.0.1:47650/mcp | amp mcp add czujka -- czujka mcp",
+    "instructionsFile": "AGENTS.md (docs/customize/agents-md exists; not fetched)",
+    "skills": "Skills exist (docs/customize/skills; not fetched); MCP can be bundled in skills",
+    "limits": "Precedence: --mcp-config > workspace > user > skills; too many tools hurts model; orbs (cloud) do not read local settings or localhost; workspace servers require approval (amp mcp doctor)",
+    "sourceUrls": ["https://ampcode.com/docs/customize/mcp"],
+    "confidence": "PEWNE (MCP); AGENTS.md/skills NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "qwen-code",
+    "name": "Qwen Code",
+    "vendor": "Alibaba (Qwen)",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.qwen\\settings.json (inferred)",
+      "linux": "~/.qwen/settings.json",
+      "macos": "~/.qwen/settings.json",
+      "project": ".qwen/settings.json"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"httpUrl\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "qwen mcp add --transport http czujka http://127.0.0.1:47650/mcp (--scope user|project)",
+    "instructionsFile": "QWEN.md / AGENTS.md (not stated on MCP page)",
+    "skills": null,
+    "limits": "Like Gemini CLI: url=SSE, httpUrl=Streamable HTTP; timeout 600000 ms; discoveryTimeoutMs 30 s stdio / 5 s remote; versionNegotiation field; appResourceMaxBytes default 1 MiB (1-4 MiB)",
+    "sourceUrls": ["https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/"],
+    "confidence": "PEWNE (Windows path WTORNE)"
+  },
+  {
+    "id": "crush",
+    "name": "Crush",
+    "vendor": "Charm",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.config\\crush\\crushrc",
+      "linux": "~/.config/crush/crushrc",
+      "macos": "~/.config/crush/crushrc",
+      "project": "./.crushrc or ./crushrc (JSON 'mcp' key deprecated but supported)"
+    },
+    "format": "crushrc (shell-like) ; JSON deprecated",
+    "serversKey": "mcp (JSON); 'mcp add' commands in crushrc",
+    "httpExample": "mcp add czujka --type http --url http://127.0.0.1:47650/mcp   |   JSON: {\"mcp\":{\"czujka\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "mcp add czujka --command czujka --args mcp",
+    "cliAdd": "mcp add ... inside crushrc",
+    "instructionsFile": "AGENTS.md (project default), CRUSH.md (~/.config/crush/CRUSH.md), ~/.config/AGENTS.md",
+    "skills": "Skill folder with SKILL.md: ~/.config/crush/skills, ~/.config/agents/skills, ~/.agents/skills, ~/.claude/skills, project .crush/skills, .agents/skills, .claude/skills, .cursor/skills",
+    "limits": "sessionless flag (\"sessionless\": true) for servers without sessions, auto-detected only for GitHub MCP hosts; crushrc runs in a full shell and $(...) in JSON runs at load time",
+    "sourceUrls": ["https://github.com/charmbracelet/crush"],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "warp",
+    "name": "Warp",
+    "vendor": "Warp",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.warp\\.mcp.json (inferred)",
+      "linux": "~/.warp/.mcp.json",
+      "macos": "~/.warp/.mcp.json",
+      "project": ".warp/.mcp.json (also reads .mcp.json, .codex/config.toml, .agents/.mcp.json)"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": "AGENTS.md / WARP.md (not mentioned on MCP page)",
+    "skills": "/agent-add-mcp skill creates file-based definitions",
+    "limits": "command and args required for local servers; project-scoped servers never auto-spawn; third-party-provider global servers auto-spawn only if enabled; UI paste of JSON from other clients",
+    "sourceUrls": ["https://docs.warp.dev/agent-platform/capabilities/mcp"],
+    "confidence": "PEWNE (config); instructions NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "lm-studio",
+    "name": "LM Studio",
+    "vendor": "LM Studio",
+    "transports": ["stdio", "http"],
+    "configFiles": {
+      "windows": "mcp.json via Program > Install > Edit mcp.json (commonly %USERPROFILE%\\.lmstudio\\mcp.json; unverified)",
+      "linux": "same UI (commonly ~/.lmstudio/mcp.json; unverified)",
+      "macos": "same UI (commonly ~/.lmstudio/mcp.json; unverified)",
+      "project": null
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": null,
+    "skills": null,
+    "limits": "Since 0.3.17 local and remote servers; page names no transports; deeplink 'Add to LM Studio'; warns of context overflow from token-heavy servers; local models have small contexts, keep outputs short",
+    "sourceUrls": ["https://lmstudio.ai/docs/app/mcp"],
+    "confidence": "PEWNE (key, UI); path NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "aider",
+    "name": "Aider",
+    "vendor": "Aider-AI",
+    "transports": [],
+    "configFiles": {
+      "windows": null,
+      "linux": null,
+      "macos": null,
+      "project": null
+    },
+    "format": null,
+    "serversKey": null,
+    "httpExample": null,
+    "stdioExample": null,
+    "cliAdd": null,
+    "instructionsFile": "CONVENTIONS.md via --read (recalled, unverified)",
+    "skills": null,
+    "limits": "No native MCP client found; only third-party MCP servers wrapping Aider (disler/aider-mcp-server). Integrate through CLI (czujka check in --lint-cmd/--test-cmd) instead. Aider own docs not checked.",
+    "sourceUrls": ["https://mcpservers.org/servers/disler/aider-mcp-server"],
+    "confidence": "WTORNE / NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "visual-studio",
+    "name": "Visual Studio 2022 (17.14+) / 2026",
+    "vendor": "Microsoft",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.mcp.json (global)",
+      "linux": null,
+      "macos": null,
+      "project": "<SOLUTIONDIR>\\.mcp.json | <SOLUTIONDIR>\\.vs\\mcp.json | <SOLUTIONDIR>\\.vscode\\mcp.json | <SOLUTIONDIR>\\.cursor\\mcp.json"
+    },
+    "format": "JSON",
+    "serversKey": "servers",
+    "httpExample": "{\"servers\":{\"czujka\":{\"url\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"servers\":{\"czujka\":{\"type\":\"stdio\",\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": null,
+    "instructionsFile": ".github/copilot-instructions.md (unverified on this page)",
+    "skills": null,
+    "limits": "Tools disabled by default, user enables; tools/list_changed resets prior tool approvals (anti rug-pull); VS 2026 18.7+ trust dialog when config or capabilities (tools, prompts, resources, instructions) change; supports prompts, resources, sampling, OAuth; org allow-list policies; GitHub policy can disable agent mode",
+    "sourceUrls": ["https://learn.microsoft.com/en-us/visualstudio/ide/mcp-servers"],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "copilot-cli",
+    "name": "GitHub Copilot CLI",
+    "vendor": "GitHub",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.copilot\\mcp-config.json (or $COPILOT_HOME)",
+      "linux": "~/.copilot/mcp-config.json",
+      "macos": "~/.copilot/mcp-config.json",
+      "project": ".mcp.json (cwd up to repo root) | .github/mcp.json (closer files win)"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:47650/mcp\",\"tools\":[\"*\"]}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"type\":\"local\",\"command\":\"czujka\",\"args\":[\"mcp\"],\"tools\":[\"*\"]}}}",
+    "cliAdd": "copilot mcp add --transport http czujka http://127.0.0.1:47650/mcp | copilot mcp add czujka -- czujka mcp | /mcp add (interactive)",
+    "instructionsFile": "AGENTS.md, .github/copilot-instructions.md (not mentioned on this page; unverified)",
+    "skills": null,
+    "limits": "type local = stdio; sse deprecated; tools field default [\"*\"]",
+    "sourceUrls": ["https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers"],
+    "confidence": "PEWNE (config); instructions NIEZWERYFIKOWANE"
+  },
+  {
+    "id": "copilot-cloud-agent",
+    "name": "GitHub Copilot coding agent / code review (cloud)",
+    "vendor": "GitHub",
+    "transports": ["stdio", "http", "sse"],
+    "configFiles": {
+      "windows": null,
+      "linux": null,
+      "macos": null,
+      "project": "GitHub repo Settings > Copilot > MCP servers (JSON in the web UI)"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": null,
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"type\":\"local\",\"command\":\"czujka\",\"args\":[\"mcp\"],\"tools\":[\"*\"]}}} (only if the binary exists in the runner)",
+    "cliAdd": null,
+    "instructionsFile": ".github/copilot-instructions.md (unverified on this page)",
+    "skills": null,
+    "limits": "tools array REQUIRED; secrets via COPILOT_MCP_* variables; tools only (no resources, no prompts); OAuth remote servers unsupported; tools run without approval; code review accepts only tools with annotations.readOnlyHint=true; cannot reach the user's 127.0.0.1",
+    "sourceUrls": ["https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/extend-cloud-agent-with-mcp"],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "antigravity",
+    "name": "Antigravity",
+    "vendor": "Google",
+    "transports": ["stdio", "http"],
+    "configFiles": {
+      "windows": "%USERPROFILE%\\.gemini\\config\\mcp_config.json (inferred)",
+      "linux": "~/.gemini/config/mcp_config.json",
+      "macos": "~/.gemini/config/mcp_config.json",
+      "project": "<workspace>/.agents/mcp_config.json"
+    },
+    "format": "JSON",
+    "serversKey": "mcpServers",
+    "httpExample": "{\"mcpServers\":{\"czujka\":{\"serverUrl\":\"http://127.0.0.1:47650/mcp\"}}}",
+    "stdioExample": "{\"mcpServers\":{\"czujka\":{\"command\":\"czujka\",\"args\":[\"mcp\"]}}}",
+    "cliAdd": "/mcp (MCP Manager in CLI); MCP Store > View raw config in IDE",
+    "instructionsFile": "not stated on MCP page (GEMINI.md / AGENTS.md unverified)",
+    "skills": null,
+    "limits": "Remote servers must use Streamable HTTP; legacy SSE and httpUrl NOT supported; timeouts 300 s connect/list, 180 s per call (timeoutSeconds overrides); lazy tool schema loading (eager:true costs tokens); unconfigured tools run in Ask mode; enabledTools/disabledTools",
+    "sourceUrls": ["https://antigravity.google/docs/mcp"],
+    "confidence": "PEWNE"
+  },
+  {
+    "id": "chatgpt",
+    "name": "ChatGPT (web / desktop)",
+    "vendor": "OpenAI",
+    "transports": ["http", "sse"],
+    "configFiles": {
+      "windows": "UI only (plugin/connector with Server URL or Secure MCP Tunnel); desktop app also shares Codex config.toml",
+      "linux": null,
+      "macos": "UI only; desktop shares Codex config.toml",
+      "project": null
+    },
+    "format": "UI",
+    "serversKey": null,
+    "httpExample": "Server URL: a public HTTPS URL or Secure MCP Tunnel (localhost not stated on the page)",
+    "stdioExample": null,
+    "cliAdd": null,
+    "instructionsFile": null,
+    "skills": null,
+    "limits": "Honors readOnlyHint: tools without it are treated as write and need confirmation; first 512 chars of server instructions should be self-contained; auth OAuth (static, CIMD, DCR), none or mixed; whether localhost is allowed is not stated",
+    "sourceUrls": ["https://developers.openai.com/api/docs/guides/developer-mode"],
+    "confidence": "PEWNE (partial); localhost WTORNE/NIEZWERYFIKOWANE"
+  }
+]

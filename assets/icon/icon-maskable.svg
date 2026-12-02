@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Czujka maskable</title>
+  <path d="M0 0L1024 0L1024 1024L0 1024Z" fill="#0A0A0C"/>
+  <path d="M284 740L284 626A114 114 0 0 1 398 740Z" fill="#FFFFFF"/>
+  <path d="M284 536A204 204 0 0 1 488 740" fill="none" stroke="#FFFFFF" stroke-width="36"/>
+  <path d="M284 428A312 312 0 0 1 596 740" fill="none" stroke="#FFFFFF" stroke-width="36"/>
+  <path d="M284 320A420 420 0 0 1 704 740" fill="none" stroke="#FFFFFF" stroke-width="36"/>
+  <circle cx="580.98" cy="443.02" r="63" fill="#0A0A0C"/>
+  <circle cx="580.98" cy="443.02" r="40.5" fill="#D1AE53"/>
+</svg>

@@ -1,0 +1,18 @@
+{
+  "name": "sklep-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Celowo podatny projekt do pokazu Czujki. Nie uruchamiać.",
+  "engines": { "node": "14.x" },
+  "dependencies": {
+    "axios": "0.21.0",
+    "event-stream": "3.3.6",
+    "express": "4.17.1",
+    "jsonwebtoken": "8.5.1",
+    "lodash": "4.17.20",
+    "minimist": "1.2.5"
+  },
+  "devDependencies": {
+    "node-fetch": "2.6.0"
+  }
+}

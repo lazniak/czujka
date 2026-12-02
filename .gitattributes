@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff2 binary
+*.zip binary
+*.gz binary
+docs/DEMO-MINISTERSTWO.md export-ignore
+.hxgit-allow export-ignore

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Czujka 64</title>
+  <path d="M4 4L46.1 4L60 12L60 60L4 60Z" fill="#0A0A0C"/>
+  <path d="M12 52L12 42A10 10 0 0 1 22 52Z" fill="#FFFFFF"/>
+  <path d="M12 34.5A17.5 17.5 0 0 1 29.5 52" fill="none" stroke="#FFFFFF" stroke-width="3"/>
+  <path d="M12 25.5A26.5 26.5 0 0 1 38.5 52" fill="none" stroke="#FFFFFF" stroke-width="3"/>
+  <path d="M12 16.5A35.5 35.5 0 0 1 47.5 52" fill="none" stroke="#FFFFFF" stroke-width="3"/>
+  <circle cx="37.1" cy="26.9" r="6" fill="#0A0A0C"/>
+  <circle cx="37.1" cy="26.9" r="4" fill="#D1AE53"/>
+</svg>

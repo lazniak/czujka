@@ -1,0 +1,23 @@
+{
+  "name": "czujka",
+  "version": "0.0.1a",
+  "description": "Czujka: local vulnerability sentinel for coding agents. MCP server, panel and local advisory database on localhost.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": { "czujka": "src/cli/main.ts" },
+  "scripts": {
+    "start": "bun src/cli/main.ts daemon",
+    "dev": "bun --watch src/cli/main.ts daemon",
+    "cli": "bun src/cli/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "lint:i18n": "bun scripts/i18n-lint.ts",
+    "check": "bun run typecheck && bun test && bun run lint:i18n",
+    "build": "bun scripts/build.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.4",
+    "typescript": "5.9.3"
+  }
+}
