@@ -8,7 +8,7 @@ import { btn, countChip, liveSection, emptyState, sectionHead, link, light, chip
 import { headlineGroups } from "../lib/sentences.js";
 import { fmtRelative, fmtNumber, dataAgeLevel } from "../lib/format.js";
 import { groupFindings, summarize, checkQueries, fetchAllPages } from "../lib/groups.js";
-import { effectiveLight } from "../lib/data.js";
+import { effectiveLight, isStale, freshnessUnknown } from "../lib/data.js";
 import { safeVersions } from "../lib/check.js";
 import { groupCard, applySafeVersions, addProjectDialog, scanComputer, projectTitle } from "./parts.js";
 
@@ -231,6 +231,17 @@ function ageBar(ov, now, L) {
   );
 }
 
+/**
+ * U-06 in the list: files changed after the last scan (stale: true), or the list did not check in time (stale: null).
+ * Either way the card is not green, and says why.
+ * @param {any} p overview row
+ */
+function freshChip(p) {
+  if (isStale(p)) return chip(t("start.card.stale"), { kind: "warn", title: t("start.card.stale.title") });
+  if (freshnessUnknown(p) && p.lastScanAt) return chip(t("start.card.unchecked"), { title: t("start.card.unchecked.title") });
+  return null;
+}
+
 /** @param {any} p @param {number} now @param {string} L */
 function projectCard(p, now, L) {
   const href = "#/projects/" + encodeURIComponent(p.id);
@@ -239,7 +250,7 @@ function projectCard(p, now, L) {
     { class: "pcard" },
     h("div", { class: "row row--between row--top" }, h("h3", { class: "pcard__title ellipsis" }, h("a", { href, text: projectTitle(p) })), light(effectiveLight(p))),
     p.path ? h("p", { class: "pcard__path ellipsis", title: p.path, text: p.path }) : h("p", { class: "pcard__path", text: p.kind === "system" ? t("project.systemPath") : "" }),
-    h("div", { class: "pcard__counts" }, PRIOS.map((x) => countChip(x, p.open[x] ?? 0))),
+    h("div", { class: "pcard__counts" }, PRIOS.map((x) => countChip(x, p.open[x] ?? 0)), freshChip(p)),
     h(
       "div",
       { class: "pcard__foot" },

@@ -6,20 +6,48 @@ import type { ScanResult } from "../core/types.ts";
 /**
  * Warning codes after which a scan is incomplete. Stable list, the panel dictionary has a text for each
  * (scanWarn.<code>). Codes not listed here (lockfile.missing, scan.rules_capped, file.unreadable for a file
- * read only by config rules, scan.outside_root, scan.reparse_point, file.device_name, exclude.*, …) are
+ * read only by config rules, scan.reparse_point, scan.link_followed, exclude.*, …) are
  * informational: they never hide a lockfile or manifest. Informational codes added in review round 4:
- * scan.nested_repo (a folder with its own .git inside a skipped folder, not read: a separate repository) and
- * manifest.custom_registry (requirements.txt installs from an index other than PyPI; detail: option:host).
+ * scan.nested_repo (a folder with its own .git inside a skipped folder; since review 5 with its kind as detail:
+ * worktree, not read, a linked worktree of this repository; submodule and vendored, their lockfiles read) and
+ * manifest.custom_registry (packages from a registry other than the public one; detail: option:host; requirements.txt
+ * since round 4, the other files of registries.ts since round 5). Informational codes added in round 5:
+ * manifest.dependency_override (Cargo [patch]/[replace], uv override-dependencies; detail: patch:<n>, overrides:<n>),
+ * scan.nested_vcs (a .hg or .svn folder next to .git or in a subfolder; detail: hg, svn) and scan.probe_shallow (the
+ * deeper probe of vendor/, deps/ … stopped at its entry budget or level limit; detail: depth:<n>). Round 6 (U-19):
+ * scan.link_followed (a link or junction to a place inside the root, walked or read there; detail: the real path),
+ * scan.reparse_point keeps the links not followed on purpose (a missing target, the root itself, a skipped folder;
+ * detail: missing, cycle, skipped).
  */
 export const INCOMPLETE_WARNING_CODES: ReadonlySet<string> = new Set([
   /** A lockfile or manifest bigger than the read limit (detail: size in bytes). */
   "file.too_large",
+  /**
+   * V-04: a deployment configuration (Dockerfile, compose, workflow, nginx, sshd, Terraform, pip settings, a YAML with
+   * a Kubernetes workload) too big for the configuration rules (detail: size in bytes). Skipping it hid a rule hit.
+   */
+  "config.too_large",
   /** A lockfile or manifest the parser could not read (detail: format:reason@line). */
   "manifest.parse_failed",
   /** A lockfile or manifest that could not be opened. */
   "manifest.unreadable",
-  /** A lockfile or manifest that is a symbolic link or junction: never followed, so not read. */
+  /**
+   * A lockfile or manifest that is a symbolic link or junction the walk does not follow: to a place outside the root
+   * or off the local disks, to nothing, or with the name of a skipped folder (detail: outside, not_local, missing).
+   */
   "manifest.link_skipped",
+  /**
+   * A link, junction or mount point to a folder (or to a file the scan would read) outside the root or off the local
+   * disks (U-19; detail: outside, not_local). CI and package managers read through it, the scan does not.
+   */
+  "scan.link_outside",
+  /** More links to folders than the walk follows (U-19; detail: "limit:<n>"). */
+  "scan.link_not_followed",
+  /**
+   * A folder, or a file the scan would read, whose name Windows cannot open (a device name such as CON or AUX, a name
+   * ending in a dot or space, a stream; U-19). It is skipped, so what it holds is not known.
+   */
+  "file.device_name",
   /**
    * Part of the file was not understood: the parser returned entries that were not valid components (detail: count),
    * build.gradle has declarations the simple reader cannot resolve (detail: "declarations:<count>"), dependencies
@@ -45,7 +73,10 @@ export const INCOMPLETE_WARNING_CODES: ReadonlySet<string> = new Set([
    * A known manifest whose dependencies the scanner cannot read and that no file next to it covers (known.ts, T-03,
    * U-04: setup.py except a bare setup() stub, setup.cfg declaring dependencies, Gemfile, mix.exs, pubspec.yaml,
    * Package.swift, Podfile without a matching lockfile, vcpkg.json, conanfile.*; detail: name), or a pyproject.toml
-   * whose dependencies are computed by the build backend (detail: "pyproject.toml:dynamic").
+   * whose dependencies are computed by the build backend (detail: "pyproject.toml:dynamic"), or a conditional
+   * manifest with constructs the text reader cannot follow, which no lockfile covers (U-13; detail:
+   * "opaque:<count>": a gem name in a variable or loop, eval_gemfile it cannot open, a gemspec it cannot pick, a mix
+   * deps list built in code, a Package.swift URL that is not a plain string).
    */
   "manifest.unsupported",
   /**

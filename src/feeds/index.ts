@@ -2,18 +2,22 @@
 
 import { existsSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
-import type { Core, FeedsModule, Outbound } from "../core/contracts.ts";
+import type { Core, DbRollbackResult, DbSnapshots, FeedsModule, Outbound } from "../core/contracts.ts";
 import { logEvent, parseJson } from "../core/db.ts";
 import { resolveEcosystem } from "../core/ecosystems.ts";
 import { CzujkaError, type FeedInfo, type FeedStatus, type FeedUpdateResult } from "../core/types.ts";
-import { type FeedDef, FeedError, type FeedRun, type FeedStateRow, type RunTrack, SHRINK, toFeedError } from "./adapter.ts";
+import { type FeedDef, FeedError, type FeedRun, type FeedStateRow, type RunTrack, SHRINK, TOUCHED_CAP, toFeedError } from "./adapter.ts";
 import { FeedCache } from "./cache.ts";
+import { CacheGuard, type CacheVerdict } from "./cache-guard.ts";
+import { cvelistFeedDef } from "./cvelist.ts";
 import { cweFeedDef } from "./cwe.ts";
 import { eolFeedDef, recomputeEol } from "./eol.ts";
 import { epssFeedDef } from "./epss.ts";
 import { euvdFeedDef } from "./euvd.ts";
 import { kevFeedDef } from "./kev.ts";
+import { nvdFeedDef } from "./nvd.ts";
 import { osvFeedDefs } from "./osv.ts";
+import { applicableSnapshot, listSnapshots, pruneSnapshots, rollbackSnapshot, SNAPSHOT_LIMITS, UndoRecorder } from "./snapshot.ts";
 import { createOutbound } from "./outbound.ts";
 import { SOURCES, allHosts, hostsFor } from "./sources.ts";
 
@@ -22,7 +26,7 @@ export { recomputeEol } from "./eol.ts";
 
 /** Every feed Czujka knows, in display order. */
 export function feedDefs(): FeedDef[] {
-  return [kevFeedDef(), epssFeedDef(), eolFeedDef(), cweFeedDef(), ...osvFeedDefs(), euvdFeedDef()];
+  return [kevFeedDef(), epssFeedDef(), eolFeedDef(), cweFeedDef(), ...osvFeedDefs(), euvdFeedDef(), nvdFeedDef(), cvelistFeedDef()];
 }
 
 /** Retry pauses after consecutive failures (ARCHITEKTURA §5.2), then the normal interval. */
@@ -53,6 +57,8 @@ interface Wrap {
   h?: string | null;
   g?: string | null;
   w?: WindowRow[];
+  /** The last run that changed data had more touched ids than TOUCHED_CAP. */
+  t?: boolean;
 }
 
 const DAY_MS = 86_400_000;
@@ -63,6 +69,7 @@ function readWrap(text: string | null): Wrap {
   const o: Wrap = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? { a: raw.a, f: typeof raw.f === "number" ? raw.f : 0 } : {};
   if (typeof raw?.h === "string" || raw?.h === null) o.h = raw.h as string | null;
   if (typeof raw?.g === "string" || raw?.g === null) o.g = raw.g as string | null;
+  if (raw?.t === true) o.t = true;
   if (Array.isArray(raw?.w)) {
     o.w = (raw.w as unknown[]).filter(
       (x): x is WindowRow => Array.isArray(x) && x.length === 3 && x.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0),
@@ -102,14 +109,12 @@ export interface FeedsOptions {
   /** Tests: replace the feed list. */
   defs?: FeedDef[];
   /**
-   * U-11e: inspects a cache folder outside the data folder before a download writes to it (links, owners, other
-   * writers). ok:false stops the update with feed.cache_insecure. The daemon passes platform's verifyCacheDir.
+   * U-11e: inspects a cache folder outside the data folder (links, owners, other writers, foreign entries). ok:false
+   * stops the update with feed.cache_insecure. The daemon passes platform's verifyCacheDir. It runs when the quick
+   * check before each use (cache-guard.ts) sees the folder changed, and at least every 10 minutes.
    */
-  verifyCache?: (dir: string) => Promise<{ ok: boolean; insecure: string[] }>;
+  verifyCache?: (dir: string) => Promise<CacheVerdict>;
 }
-
-/** A passed cache inspection is trusted for this long (it costs two system commands on Windows). */
-const CACHE_VERIFY_TTL_MS = 10 * 60_000;
 
 export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
   const { db, bus, log } = core;
@@ -117,12 +122,45 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
   const defs = opts.defs ?? feedDefs();
   const byId = new Map(defs.map((d) => [d.id, d]));
   const outbound = opts.outbound ?? createOutbound({ db, hostsFor, allHosts });
+  // U-11: a cache folder outside the data folder is checked right before each use (cache-guard.ts).
+  const guardedRoot = (): string | null => {
+    const root = core.setting("cache.dir") || core.paths.cache;
+    const rel = relative(core.paths.home, root);
+    if (!rel.startsWith("..") && !isAbsolute(rel)) return null; // inside the tightened data folder
+    return existsSync(root) ? root : null; // nothing to inspect yet: created by this run, inside an accepted path
+  };
+  const guard = new CacheGuard({
+    root: guardedRoot,
+    ...(opts.verifyCache ? { verify: opts.verifyCache } : {}),
+    onInsecure: (paths, stage) => logEvent(db, "security", "daemon.cache_insecure", { paths, source: "feed_update", stage }, { level: "warn", actor: "daemon" }),
+    onForeign: (paths, count) => logEvent(db, "security", "daemon.cache_foreign", { paths: paths.slice(0, 20), count, source: "feed_update" }, { level: "warn", actor: "daemon" }),
+  });
   const cache = new FeedCache(
     () => join(core.setting("cache.dir") || core.paths.cache, "feeds"),
     () => ({ maxBytes: Math.max(1, core.setting("cache.maxMb")) * 1024 * 1024, maxAgeMs: Math.max(1, core.setting("cache.maxAgeDays")) * 86_400_000 }),
     // File times are wall-clock: compare them with the wall clock, not with core.now().
     Date.now,
+    () => guard.safe(),
   );
+  /** Cleanup with the feeds folder pinned, so it cannot be swapped between the listing and the deletes (U-11). */
+  const cleanPinned = (o?: { all?: boolean }) => {
+    const pin = guard.pin();
+    try {
+      return cache.clean(o);
+    } finally {
+      pin.close();
+      guard.wrote();
+    }
+  };
+  // Undo log of the public data per batch of updates (snapshot.ts): what "db rollback" goes back to.
+  const snapDir = () => core.paths.snapshots;
+  const undo = new UndoRecorder(db, snapDir, core.now, (code, data, level) => logEvent(db, "feed", code, data, { level: level ?? "info" }));
+  let rolling = false;
+  try {
+    pruneSnapshots(snapDir(), core.now());
+  } catch {
+    // best effort; the next batch prunes again
+  }
 
   // ---------------------------------------------------------------- seed feed_state
   {
@@ -169,25 +207,8 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
       errorCode: row.error_code,
       errorDetail: row.error_detail,
       intervalMinutes: row.interval_minutes,
+      touchedTruncated: readWrap(row.cursor).t === true,
     };
-  };
-
-  // ---------------------------------------------------------------- cache folder outside the data folder (U-11e)
-  let cacheVerified: { dir: string; at: number } | null = null;
-  const checkCacheDir = async (): Promise<void> => {
-    if (!opts.verifyCache) return;
-    const root = core.setting("cache.dir") || core.paths.cache;
-    const rel = relative(core.paths.home, root);
-    if (!rel.startsWith("..") && !isAbsolute(rel)) return; // inside the tightened data folder
-    if (!existsSync(root)) return; // nothing to inspect yet; the folder is created by this run, inside an accepted path
-    if (cacheVerified && cacheVerified.dir === root && Date.now() - cacheVerified.at < CACHE_VERIFY_TTL_MS) return;
-    const v = await opts.verifyCache(root);
-    if (!v.ok) {
-      cacheVerified = null;
-      logEvent(db, "security", "daemon.cache_insecure", { paths: v.insecure.slice(0, 5), source: "feed_update" }, { level: "warn", actor: "daemon" });
-      throw new FeedError("feed.cache_insecure", { paths: v.insecure.slice(0, 5) });
-    }
-    cacheVerified = { dir: root, at: Date.now() };
   };
 
   // ---------------------------------------------------------------- runner (one at a time)
@@ -195,7 +216,7 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
   let running = 0;
 
   const empty = (feedId: string, outcome: FeedUpdateResult["outcome"], code?: string, detail?: string): FeedUpdateResult => ({
-    feedId, outcome, records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 0, touchedAdvisories: [],
+    feedId, outcome, records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 0, touchedAdvisories: [], touchedTruncated: false,
     ...(code ? { errorCode: code } : {}), ...(detail ? { errorDetail: detail } : {}),
   });
 
@@ -219,8 +240,9 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
       downloaded: null,
       accepted: null,
     };
+    let truncated = wrap.t === true;
     const saveWrap = (a: unknown, f: number, w: WindowRow[], good: string | null) =>
-      JSON.stringify({ a: a ?? null, f, h: track.fileSha, g: good, w });
+      JSON.stringify({ a: a ?? null, f, h: track.fileSha, g: good, w, ...(truncated ? { t: true } : {}) });
     let lastEmit = 0;
     let lastPhase = "";
     const run: FeedRun = {
@@ -231,10 +253,11 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
       state,
       force: !!o.force,
       signal: o.signal,
-      cacheDir: cache.dir(),
+      cacheDir: cache.path(),
       cursor: wrap.a ?? null,
       now: started,
       progress: (phase, done, total) => {
+        undo.checkSize();
         const t = Date.now();
         if (phase === lastPhase && t - lastEmit < PROGRESS_EVERY_MS && done !== total) return;
         lastEmit = t;
@@ -246,13 +269,25 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
       actor: o.actor ?? "daemon",
       window: windowOf(wrap.w, started),
       track,
+      ...(guardedRoot() !== null ? { cacheGuard: guard } : {}),
     };
     let result: FeedUpdateResult;
+    // U-11: the feeds folder (and every folder above it) cannot be renamed or deleted while the run uses it (Windows)
+    let pin: { close(): void } = { close() {} };
     try {
-      await checkCacheDir();
+      await guard.check("run");
+      const created = !existsSync(cache.path());
+      cache.dir();
+      if (created) guard.wrote(true);
+      pin = guard.pin();
+      await undo.beforeFeed(feedId);
       const res = await def.adapter.run(run);
       const now = core.now();
       const updated = res.outcome === "updated";
+      undo.afterFeed(feedId, updated);
+      // A cut touched list means "re-match everything": consumers must not narrow to it.
+      const cut = res.touchedTruncated ?? res.touched.length >= TOUCHED_CAP;
+      if (updated) truncated = cut;
       // A shrink a person accepted becomes the new baseline; otherwise the run joins the 30-day window.
       const w = res.active !== undefined ? recordWindow(track.accepted ? [] : (wrap.w ?? []), now, res.active, track.accepted ? 0 : (res.lost ?? 0)) : (wrap.w ?? []);
       db.run(
@@ -281,15 +316,18 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
         bytes: res.bytes,
         durationMs: now - started,
         touchedAdvisories: res.touched,
+        touchedTruncated: cut,
       };
       logEvent(db, "feed", updated ? "feed.updated" : "feed.unchanged", {
         feedId, records: res.records, added: res.added, changed: res.changed, removed: res.removed, invalid: res.invalid ?? 0, bytes: res.bytes, ms: now - started,
         ...(res.active !== undefined ? { active: res.active, lost: res.lost ?? 0 } : {}),
         ...(track.accepted ? { acceptedShrink: track.accepted } : {}),
+        ...(cut ? { touchedTruncated: true, touched: res.touched.length } : {}),
       });
     } catch (e) {
       const fe = toFeedError(e);
       const now = core.now();
+      undo.afterFeed(feedId, false);
       if (fe.code === "feed.aborted") {
         // Shutdown or a user's cancel is not a failure: no backoff, no warning. The feed is simply due again.
         // The cache file may already be a new download: keep its hash.
@@ -326,25 +364,42 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
       cache.clean();
     } catch {
       // cleanup is best effort
+    } finally {
+      pin.close();
+      guard.wrote();
     }
     bus.emit("feed.finished", result);
     return result;
   };
 
   const update = (feedId: string, o: UpdateOptions = {}): Promise<FeedUpdateResult> => {
+    // Everything queued together is one batch for the undo log (one snapshot).
+    undo.hold();
     const p = chain.then(
       () => runOne(feedId, o),
       () => runOne(feedId, o),
     );
-    chain = p.catch(() => undefined);
-    return p.catch((e) => empty(feedId, "error", toFeedError(e).code));
+    const done = p.finally(() => undo.release());
+    chain = done.catch(() => undefined);
+    return done.catch((e) => empty(feedId, "error", toFeedError(e).code));
   };
 
   const updateAll = async (o: { force?: boolean; signal?: AbortSignal } = {}): Promise<FeedUpdateResult[]> => {
+    undo.hold();
+    try {
+      return await updateDue(o);
+    } finally {
+      undo.release();
+    }
+  };
+
+  const updateDue = async (o: { force?: boolean; signal?: AbortSignal }): Promise<FeedUpdateResult[]> => {
     const out: FeedUpdateResult[] = [];
     // npm is ~70% of the default download and minutes of import: run it last, so that the first answers
-    // (KEV, EPSS, end-of-life, the smaller ecosystems) are there within seconds of the first start.
-    const order = [...defs].sort((x, y) => Number(x.id === "osv:npm") - Number(y.id === "osv:npm"));
+    // (KEV, EPSS, end-of-life, the smaller ecosystems) are there within seconds of the first start. The optional
+    // CVE-level feeds (NVD, CVE List) only enrich: after everything else.
+    const late = (id: string) => (id === "osv:npm" ? 1 : id === "nvd" || id === "cvelist" ? 2 : 0);
+    const order = [...defs].sort((x, y) => late(x.id) - late(y.id));
     for (const d of order) {
       if (o.signal?.aborted) break;
       const st = getState(d.id);
@@ -369,6 +424,51 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
     }
     logEvent(db, "feed", enabled ? "feed.enabled" : "feed.disabled", { feedId, by });
     return toInfo(getState(feedId)!, now);
+  };
+
+  // ---------------------------------------------------------------- snapshots and rollback
+  const snapshots = (): DbSnapshots => {
+    const items = listSnapshots(snapDir());
+    const next = applicableSnapshot(db, snapDir());
+    return {
+      dir: snapDir(),
+      bytes: items.reduce((n, s) => n + s.bytes, 0),
+      keep: SNAPSHOT_LIMITS.keep,
+      maxBytes: SNAPSHOT_LIMITS.maxBytes,
+      maxAgeDays: SNAPSHOT_LIMITS.maxAgeDays,
+      items: items.map((s) => ({ id: s.id, createdAt: s.createdAt, feeds: s.feeds, rows: s.rows, bytes: s.bytes, applicable: s.id === next?.id })),
+    };
+  };
+
+  const rollback = (o: { actor: string }): Promise<DbRollbackResult> => {
+    if (running > 0 || undo.active || rolling) return Promise.reject(new CzujkaError("feeds.busy", 409, {}));
+    if (!applicableSnapshot(db, snapDir())) return Promise.reject(new CzujkaError("db.no_snapshot", 409, {}));
+    rolling = true;
+    const p = chain.then(async () => {
+      try {
+        const r = await rollbackSnapshot(db, snapDir(), core.now());
+        try {
+          recomputeEol(db, core.now());
+        } catch {
+          // end-of-life tables may be empty
+        }
+        const result: DbRollbackResult = {
+          snapshotId: r.snapshot.id,
+          createdAt: r.snapshot.createdAt,
+          feeds: r.snapshot.feeds,
+          restoredRows: r.restoredRows,
+          advisories: r.advisories,
+          durationMs: Math.round(r.durationMs),
+        };
+        logEvent(db, "admin", "db.rolled_back", { ...result }, { actor: o.actor, level: "warn" });
+        bus.emit("db.restored", result);
+        return result;
+      } finally {
+        rolling = false;
+      }
+    });
+    chain = p.catch(() => undefined);
+    return p;
   };
 
   // ---------------------------------------------------------------- scheduler
@@ -397,7 +497,12 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
       if (now - lastClean > 3_600_000) {
         lastClean = now;
         try {
-          cache.clean();
+          cleanPinned();
+        } catch {
+          // best effort
+        }
+        try {
+          pruneSnapshots(snapDir(), now, undo.active);
         } catch {
           // best effort
         }
@@ -457,9 +562,11 @@ export function createFeeds(core: Core, opts: FeedsOptions = {}): FeedsModule {
       schedulerAbort?.abort();
       schedulerAbort = null;
     },
-    isBusy: () => running > 0,
+    isBusy: () => running > 0 || rolling,
+    snapshots,
+    rollback,
     cacheInfo: () => cache.info(),
-    cleanCache: (o?: { all?: boolean }) => cache.clean(o),
+    cleanCache: (o?: { all?: boolean }) => cleanPinned(o),
     outbound,
   };
 }

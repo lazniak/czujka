@@ -6,6 +6,7 @@ import { LIMITS } from "../core/config.ts";
 import type { Core, Outbound } from "../core/contracts.ts";
 import { type Db, logEvent } from "../core/db.ts";
 import { CzujkaError } from "../core/types.ts";
+import type { CacheCheck } from "./cache-guard.ts";
 
 /** Error with a stable code. The runner stores it in feed_state and in the result. */
 export class FeedError extends Error {
@@ -68,6 +69,11 @@ export interface FeedRun {
   window: { peak: number; lost: number };
   /** Mutable notes the runner persists after the adapter returns or throws. */
   track: RunTrack;
+  /**
+   * U-11: checks of a cache folder outside the data folder, right before each download, after it and before a cached
+   * file is read (cache-guard.ts). Absent for the cache in the data folder and in tests that build a run by hand.
+   */
+  cacheGuard?: CacheCheck;
 }
 
 export interface RunTrack {
@@ -90,6 +96,11 @@ export interface AdapterResult {
   /** Bytes transferred in this run. */
   bytes: number;
   touched: string[];
+  /**
+   * More ids were touched than `touched` holds (TouchSet.overflow). When undefined the runner treats a list that
+   * reached TOUCHED_CAP as cut.
+   */
+  touchedTruncated?: boolean;
   /** Validation failures (skipped records). */
   invalid?: number;
   /** New conditional-request state; undefined keeps the stored value. */
@@ -269,9 +280,11 @@ export function cacheTampered(r: FeedRun, file: string, expected: string, actual
  * the bytes are known to be the ones our download wrote.
  */
 export async function openVerified(r: FeedRun, dl: Downloaded): Promise<number> {
+  await r.cacheGuard?.check("import");
   const fd = openSync(dl.file, "r");
   let actual: string;
   try {
+    r.cacheGuard?.checkFile(fd, dl.file, "import");
     actual = await sha256OfFd(fd, r.signal);
   } catch (e) {
     closeSync(fd);
@@ -286,7 +299,20 @@ export async function openVerified(r: FeedRun, dl: Downloaded): Promise<number> 
 
 /** Reads a downloaded cache file whole and checks it against the hash computed while downloading. */
 export function readVerified(r: FeedRun, dl: Downloaded): Buffer {
-  const buf = readFileSync(dl.file);
+  let buf: Buffer;
+  if (r.cacheGuard) {
+    // U-11: the folder is the one checked before the download, and the bytes come from the checked descriptor
+    r.cacheGuard.checkSync("import");
+    const fd = openSync(dl.file, "r");
+    try {
+      r.cacheGuard.checkFile(fd, dl.file, "import");
+      buf = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } else {
+    buf = readFileSync(dl.file);
+  }
   const actual = sha256Hex(buf);
   if (actual !== dl.sha256) throw cacheTampered(r, dl.file, dl.sha256, actual);
   return buf;
@@ -314,6 +340,8 @@ export interface Downloaded {
 /** Conditional GET of url into the cache folder. */
 export async function downloadToCache(r: FeedRun, url: string, fileName: string, mode: ConditionalMode = "both", maxBytes?: number): Promise<Downloaded> {
   const file = join(r.cacheDir, fileName);
+  // U-11: right before anything is requested or written, not up to 10 minutes earlier
+  await r.cacheGuard?.check("download");
   mkdirSync(r.cacheDir, { recursive: true });
   const headers: Record<string, string> = {};
   const haveFile = existsSync(file);
@@ -322,13 +350,26 @@ export async function downloadToCache(r: FeedRun, url: string, fileName: string,
     if ((mode === "both" || mode === "lm") && r.state.last_modified) headers["if-modified-since"] = r.state.last_modified;
   }
   r.hold(file);
-  const res = await r.outbound.download(url, file, {
-    headers,
-    sourceId: r.def.sourceId,
-    signal: r.signal,
-    maxBytes,
-    onProgress: (done, total) => r.progress("download", done, total),
-  });
+  const guard = r.cacheGuard;
+  let res: Awaited<ReturnType<Outbound["download"]>>;
+  try {
+    res = await r.outbound.download(url, file, {
+      headers,
+      sourceId: r.def.sourceId,
+      signal: r.signal,
+      maxBytes,
+      onProgress: (done, total) => r.progress("download", done, total),
+      ...(guard ? { checkFile: (fd: number, p: string) => guard.checkFile(fd, p, "download") } : {}),
+    });
+  } catch (e) {
+    // A folder swapped during the download makes the rename or a write fail: name the cause, not the symptom.
+    if (guard && !(e instanceof CzujkaError && e.code === "feed.cache_insecure")) await guard.check("download");
+    throw e;
+  }
+  if (guard && res.status !== 304) {
+    guard.wrote();
+    guard.checkSync("downloaded");
+  }
   if (res.status === 304) {
     // Nothing is imported on 304, but a cache file that no longer matches our own download was changed by
     // someone else: report it and drop the file instead of keeping it around as trusted.
@@ -361,6 +402,7 @@ async function verifyPath(r: FeedRun, file: string, expected: string): Promise<v
   }
   let actual: string;
   try {
+    r.cacheGuard?.checkFile(fd, file, "import");
     actual = await sha256OfFd(fd, r.signal);
   } finally {
     closeSync(fd);
@@ -406,6 +448,10 @@ export function toFeedError(e: unknown): FeedError {
   if (e instanceof FeedError) return e;
   if (e instanceof CzujkaError) return new FeedError(e.code, e.data);
   const name = (e as { name?: string })?.name;
-  if (name === "ZipError") return new FeedError((e as { code: string }).code, (e as { detail?: Record<string, unknown> }).detail ?? {});
+  if (name === "ZipError") {
+    const code = (e as { code: string }).code;
+    // the sliced layout check of a zip (V-19) stops on the run's signal: that is a stopped update, not a bad archive
+    return new FeedError(code === "zip.aborted" ? "feed.aborted" : code, (e as { detail?: Record<string, unknown> }).detail ?? {});
+  }
   return new FeedError("feed.internal", { detail: (e instanceof Error ? e.message : String(e)).slice(0, 300) });
 }

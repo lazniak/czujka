@@ -6,7 +6,8 @@ import type { Component } from "../../core/types.ts";
 import { parseJson } from "../formats/jsonc.ts";
 import { descendants, kidText, parseXml, type XmlElement } from "../formats/xml.ts";
 import { parseYaml } from "../formats/yaml.ts";
-import { arrayOf, comp, directSpec, dirname, out, recordOf, runtime, strOf, versionFromSpec, type ParseContext, type ParseOutput, type ParserDef } from "./common.ts";
+import { pubHosted, RegistryNotes } from "../registries.ts";
+import { arrayOf, comp, directSpec, dirname, out, recordOf, runtime, strOf, Unresolved, versionFromSpec, type ParseContext, type ParseOutput, type ParserDef } from "./common.ts";
 
 // ---------------------------------------------------------------- NuGet
 
@@ -162,7 +163,23 @@ export function parseComposerJson(content: string, rel: string): ParseOutput {
       comps.push(comp("Packagist", name, rel, { version, spec: version ? null : spec, direct: true, dev }));
     }
   }
-  return out(comps);
+  // "path" repositories (a list, or an object keyed by name): local folders, maybe a glob ("packages/*"), that a
+  // required package comes from; each one is another project to scan (T-05 b), outside the root it is counted
+  const un = new Unresolved();
+  // "composer" repositories (a Packagist mirror or a private Satis) and VCS repositories (vcs, git, github, …) are
+  // sources other than packagist.org (U-20): informational, the names are still checked against the Packagist data
+  const notes = new RegistryNotes(rel, "Packagist");
+  const repos = Array.isArray(j.repositories) ? j.repositories : Object.values(recordOf(j.repositories) ?? {});
+  for (const raw of repos) {
+    const r = recordOf(raw);
+    const url = strOf(r?.url);
+    const type = strOf(r?.type)?.toLowerCase() ?? "";
+    if (type === "path" && url) un.local(dirname(rel), url, ["composer.json"]);
+    else if (type === "composer") notes.add("composer", url);
+    else if (/^(vcs|git|github|gitlab|bitbucket|git-bitbucket|hg|fossil|svn|perforce)$/.test(type)) notes.add("vcs", url);
+    else if (type === "package") notes.add("package", strOf(recordOf(recordOf(r?.package)?.dist)?.url));
+  }
+  return out(comps, [...un.warnings(rel), ...notes.warnings], un.refs);
 }
 
 // ---------------------------------------------------------------- RubyGems
@@ -241,6 +258,8 @@ export function parsePubspecLock(content: string, rel: string): ParseOutput {
   const doc = recordOf(parseYaml(content));
   if (!doc) throw new Error("not_a_mapping");
   const comps: Component[] = [];
+  // a hosted package from another server than pub.dev (U-20): informational, the name is checked against pub.dev data
+  const notes = new RegistryNotes(rel, "Pub");
   for (const [name, raw] of Object.entries(recordOf(doc.packages) ?? {})) {
     const r = recordOf(raw);
     const version = strOf(r?.version);
@@ -251,9 +270,10 @@ export function parsePubspecLock(content: string, rel: string): ParseOutput {
     // git packages are not pub.dev releases: the name is still checked (T-04); path and sdk packages are local
     if (source === "git") comps.push(comp("Pub", name, rel, { spec: directSpec("git"), ...flags }));
     if (!version || source !== "hosted") continue;
+    notes.add("hosted", pubHosted(r.description));
     comps.push(comp("Pub", name, rel, { version, ...flags }));
   }
-  return out(comps);
+  return out(comps, notes.warnings);
 }
 
 // ---------------------------------------------------------------- SwiftURL (Package.resolved, versions 1 to 3)
@@ -276,14 +296,24 @@ export function parsePackageResolved(content: string, rel: string): ParseOutput 
   const pins = recordOf(j.object)?.pins ?? j.pins;
   if (!Array.isArray(pins)) throw new Error("no_pins");
   const comps: Component[] = [];
+  // a registry pin ("kind": "registry", identity "scope.name") has no repository URL, and OSV names Swift packages
+  // by that URL: not checked, so counted (manifest.partial "unnamed:<n>", incomplete), never skipped in silence
+  let unnamed = 0;
   for (const raw of pins) {
     const p = recordOf(raw);
     if (!p) continue;
     const kind = strOf(p.kind);
-    if (kind && kind !== "remoteSourceControl") continue; // local packages and registry pins without a URL
+    if (kind === "localSourceControl" || kind === "fileSystem") continue; // the project's own local packages
+    if (kind && kind !== "remoteSourceControl") {
+      unnamed++;
+      continue;
+    }
     const location = strOf(p.location) ?? strOf(p.repositoryURL);
     const name = location ? swiftUrlName(location) : null;
-    if (!name) continue;
+    if (!name) {
+      unnamed++;
+      continue;
+    }
     const state = recordOf(p.state);
     const version = strOf(state?.version);
     const branch = strOf(state?.branch);
@@ -291,7 +321,7 @@ export function parsePackageResolved(content: string, rel: string): ParseOutput 
     const spec = version ? null : branch ? `branch:${branch}` : revision ? `revision:${revision.slice(0, 40)}` : "*";
     comps.push(comp("SwiftURL", name, rel, { version, spec }));
   }
-  return out(comps);
+  return out(comps, unnamed ? [{ code: "manifest.partial", file: rel, detail: `unnamed:${unnamed}` }] : []);
 }
 
 // ---------------------------------------------------------------- CocoaPods (Podfile.lock)

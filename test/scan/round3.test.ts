@@ -98,8 +98,11 @@ describe("T-03: a manifest the scanner cannot read is covered only by a file tha
 
   // round 4 (U-04): setup.py is never read, so it always says so unless a lockfile or a static pyproject.toml covers
   // it; a requirements file named in the text no longer covers (the text proves nothing)
-  test("setup.py with arguments and nothing covering it is incomplete, even without install_requires", async () => {
-    const r = await scan({ "setup.py": 'from setuptools import setup, Extension\nsetup(name="x", python_requires=">=3.8", ext_modules=[Extension("x", ["x.c"])])\n' });
+  test("setup.py with arguments that could carry dependencies and nothing covering it is incomplete", async () => {
+    // round 6: an extension build with no dependency keyword, no ** and no exec declares nothing (real repositories)
+    const ext = await scan({ "setup.py": 'from setuptools import setup, Extension\nsetup(name="x", python_requires=">=3.8", ext_modules=[Extension("x", ["x.c"])])\n' });
+    expect(codes(ext)).not.toContain("manifest.unsupported setup.py setup.py");
+    const r = await scan({ "setup.py": 'from setuptools import setup, Extension\nkw = load()\nsetup(name="x", ext_modules=[Extension("x", ["x.c"])], **kw)\n' });
     expect(codes(r)).toContain("manifest.unsupported setup.py setup.py");
     const named = await scan({ "setup.py": 'from setuptools import setup\nsetup(install_requires=open("requirements.txt").read().splitlines())\n', "requirements.txt": "flask==2.0.0\n" });
     expect(isIncomplete(named)).toBe(true);
@@ -289,7 +292,7 @@ describe("T-05: skipped folders follow one rule", () => {
     expect(r.files.some((f) => f.startsWith("vendor/"))).toBe(false);
   });
 
-  test("repository with git worktrees in .worktrees/ and .claude/worktrees/: not read, only an informational trace", async () => {
+  test("hand-written .git files in .worktrees/ and .claude/worktrees/ (no git back link): read like vendored code", async () => {
     const r = await scan({
       "package.json": JSON.stringify({ dependencies: { lodash: "4.17.21" } }),
       ".worktrees/feature/.git": "gitdir: ../../.git/worktrees/feature\n",
@@ -298,10 +301,11 @@ describe("T-05: skipped folders follow one rule", () => {
       ".claude/worktrees/agent-1/package-lock.json": MALICIOUS_LOCK,
       ".claude/settings.json": "{}",
     });
-    // round 4 (U-08): a separate checkout is named (informational), never read
-    expect(codes(r).sort()).toEqual(["scan.nested_repo .claude/worktrees/agent-1", "scan.nested_repo .worktrees/feature"]);
+    // U-08 (review 5): only a real linked worktree (git's back link) is passed over; real worktrees are in
+    // test/scan/nested-repo.test.ts
+    expect(codes(r).sort()).toEqual(["scan.nested_repo .claude/worktrees/agent-1 vendored", "scan.nested_repo .worktrees/feature vendored"]);
     expect(isIncomplete(r)).toBe(false);
-    expect(hasEventStream(r)).toBe(false);
+    expect(hasEventStream(r)).toBe(true);
   });
 
   test("a Python virtual environment: site-packages is not listed, the rest is probed", async () => {

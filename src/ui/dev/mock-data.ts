@@ -130,12 +130,25 @@ export const SOURCES: SourceInfo[] = [
     title: "National Vulnerability Database",
     publisher: "NIST",
     homepage: "https://nvd.nist.gov",
-    licenceName: "NVD terms of use",
-    licenceUrl: "https://nvd.nist.gov/developers/terms-of-use",
-    requiredNotice: "This product uses the NVD API but is not endorsed or certified by the NVD.",
-    attribution: "National Institute of Standards and Technology",
+    licenceName: "Public domain (17 U.S.C.), notice requested",
+    licenceUrl: "https://nvd.nist.gov/developers/start-here",
+    requiredNotice: "This product uses data from the NVD API but is not endorsed or certified by the NVD.",
+    attribution: "NVD",
     mode: "optional",
-    hosts: ["services.nvd.nist.gov"],
+    hosts: ["nvd.nist.gov"],
+  },
+  {
+    id: "cve",
+    title: "CVE List",
+    publisher: "CVE Program / The MITRE Corporation",
+    homepage: "https://www.cve.org",
+    licenceName: "CVE Terms of Use",
+    licenceUrl: "https://www.cve.org/Legal/TermsOfUse",
+    requiredNotice:
+      "CVE® is a registered trademark of The MITRE Corporation. Copyright © The MITRE Corporation. Use of CVE data is subject to the CVE Terms of Use: https://www.cve.org/Legal/TermsOfUse",
+    attribution: "CVE Program",
+    mode: "optional",
+    hosts: ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"],
   },
 ];
 
@@ -159,6 +172,7 @@ function feed(now: number, id: string, sourceId: string, label: string, url: str
     errorCode: null,
     errorDetail: null,
     intervalMinutes: 360,
+    touchedTruncated: false,
     ...extra,
   };
 }
@@ -192,7 +206,8 @@ export function makeFeeds(now: number): FeedInfo[] {
     feed(now, "eol", "eol", "endoflife.date", "https://endoflife.date/api/v1/products/full", 412, 3_079_205, "ok", { intervalMinutes: 1440 }),
     feed(now, "cwe", "cwe", "CWE", "https://cwe.mitre.org/data/xml/cwec_latest.xml.zip", 944, 1_660_201, "ok", { intervalMinutes: 10080 }),
     feed(now, "euvd", "euvd", "EUVD", "https://euvdservices.enisa.europa.eu/api/dump", 0, null, "disabled"),
-    feed(now, "nvd", "nvd", "NVD", "https://services.nvd.nist.gov/rest/json/cves/2.0", 0, null, "disabled"),
+    feed(now, "nvd", "nvd", "NVD (JSON 2.0 data feeds)", "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-modified.json.gz", 0, null, "disabled", { intervalMinutes: 360 }),
+    feed(now, "cvelist", "cve", "CVE List V5 (CVE Program)", "https://github.com/CVEProject/cvelistV5/releases", 318_204, 713_998_321, "ok", { intervalMinutes: 360, enabledBy: "user" }),
   ];
 }
 
@@ -678,7 +693,7 @@ function projectSpecs(): ProjectSpec[] {
   return [
     {
       project: {
-        id: "prj_sklepweb0001", name: "sklep-web", path: "C:\\Users\\demo\\code\\sklep-web", kind: "repo", exposure: "internet", criticality: "normal",
+        id: "prj_sklepweb0001", name: "acme-shop", path: "C:\\Users\\demo\\code\\acme-shop", kind: "repo", exposure: "internet", criticality: "normal",
         guidelines: { note: "Sklep internetowy. Dane klientów, płatności przez bramkę operatora.", blockAt: "P1", relaxDevDependencies: true, minSeverity: "medium", exclude: ["e2e/fixtures/**"], ignores: [] },
         createdBy: "panel", lastScanStatus: "ok", scannedAgoMin: 125,
       },
@@ -704,7 +719,7 @@ function projectSpecs(): ProjectSpec[] {
     },
     {
       project: {
-        id: "prj_platnosc002", name: "api-platnosci", path: "C:\\Users\\demo\\code\\api-platnosci", kind: "repo", exposure: "internet", criticality: "high",
+        id: "prj_platnosc002", name: "acme-payments-api", path: "C:\\Users\\demo\\code\\acme-payments-api", kind: "repo", exposure: "internet", criticality: "high",
         guidelines: { note: "Usługa płatności. Dane kart nie przechodzą przez nasz serwer.", blockAt: "P2", relaxDevDependencies: true },
         createdBy: "claude-code", lastScanStatus: "ok", scannedAgoMin: 18,
       },
@@ -723,7 +738,7 @@ function projectSpecs(): ProjectSpec[] {
     },
     {
       project: {
-        id: "prj_analiza0003", name: "analiza-danych", path: "D:\\projekty\\analiza-danych", kind: "repo", exposure: "internal", criticality: "normal",
+        id: "prj_analiza0003", name: "data-lab", path: "D:\\projects\\data-lab", kind: "repo", exposure: "internal", criticality: "normal",
         guidelines: { blockAt: "P1" },
         createdBy: "cursor", lastScanStatus: "partial", scannedAgoMin: 300,
       },
@@ -741,7 +756,7 @@ function projectSpecs(): ProjectSpec[] {
     },
     {
       project: {
-        id: "prj_narzedz0004", name: "narzedzia-cli", path: "D:\\projekty\\narzedzia-cli", kind: "repo", exposure: "local", criticality: "low",
+        id: "prj_narzedz0004", name: "dev-tools-cli", path: "D:\\projects\\dev-tools-cli", kind: "repo", exposure: "local", criticality: "low",
         guidelines: { blockAt: "never", relaxDevDependencies: true, ignores: [] },
         createdBy: "codex", lastScanStatus: "ok", scannedAgoMin: 60 * 26,
       },
@@ -771,7 +786,7 @@ function projectSpecs(): ProjectSpec[] {
     },
     {
       project: {
-        id: "prj_landing0006", name: "landing-2027", path: "C:\\Users\\demo\\code\\landing-2027", kind: "repo", exposure: "internet", criticality: "normal",
+        id: "prj_landing0006", name: "launch-site", path: "C:\\Users\\demo\\code\\launch-site", kind: "repo", exposure: "internet", criticality: "normal",
         guidelines: {}, createdBy: "panel", lastScanStatus: null, scannedAgoMin: null,
       },
       components: [],
@@ -878,6 +893,7 @@ export interface MockState {
   service: { installed: boolean; running: boolean; method: string };
   savedQueries: Array<{ id: number; name: string; query: string; createdAt: number }>;
   cache: { dir: string; bytes: number; files: number; maxBytes: number };
+  snapshots: Array<{ id: string; createdAt: number; feeds: string[]; rows: number; bytes: number }>;
   ids: { finding: number; event: number; notification: number; query: number; component: number };
 }
 
@@ -938,6 +954,11 @@ function buildAdvisory(spec: Spec, state: { projects: Project[]; components: Map
     links,
     local,
     origin: { sourceId: "osv", feedId: spec.feedId, licence: src.licenceName, licenceUrl: src.licenceUrl },
+    // the optional CVE List feed is on in the mock: its record of the CVE, with the same score as the advisory
+    cveData: cve
+      ? [{ cveId: cve, feedId: "cvelist", sourceId: "cve", state: "PUBLISHED", rejected: false, published: ms(spec.published), modified: ms(spec.modified), cvss3Score: spec.cvss ?? null, cvss3Vector: spec.vector ?? null, cvss4Score: null, cvss4Vector: null, cwe: spec.cwe ?? [], summary: spec.summary }]
+      : [],
+    enriched: {},
   };
 }
 
@@ -1016,10 +1037,14 @@ export function createMockState(now: number = Date.now()): MockState {
     clients: makeClients(),
     service: { installed: true, running: true, method: "schtasks" },
     savedQueries: [
-      { id: 1, name: "Krytyczne w KEV, npm", query: "q=&eco=npm&sev=critical&kev=1&sort=published", createdAt: now - 10 * DAY },
-      { id: 2, name: "Złośliwe paczki z ostatniego miesiąca", query: `mal=1&from=${ymd(now - 30 * DAY)}&sort=published`, createdAt: now - 2 * DAY },
+      { id: 1, name: "Critical in KEV, npm", query: "q=&eco=npm&sev=critical&kev=1&sort=published", createdAt: now - 10 * DAY },
+      { id: 2, name: "Malicious packages, last month", query: `mal=1&from=${ymd(now - 30 * DAY)}&sort=published`, createdAt: now - 2 * DAY },
     ],
     cache: { dir: "C:\\Users\\demo\\AppData\\Local\\Czujka\\cache", bytes: 538_402_114, files: 14, maxBytes: DEFAULT_SETTINGS["cache.maxMb"] * 1024 * 1024 },
+    snapshots: [
+      { id: `${now - 2 * HOUR - 4 * 60_000}-4f1c9a20`, createdAt: now - 2 * HOUR - 4 * 60_000, feeds: ["epss", "kev", "osv:npm"], rows: 418_212, bytes: 23_480_320 },
+      { id: `${now - 26 * HOUR}-0b7e33d1`, createdAt: now - 26 * HOUR, feeds: ["osv:PyPI"], rows: 1_284, bytes: 1_101_824 },
+    ],
     ids,
   };
   ids.query = 3;
@@ -1083,11 +1108,11 @@ function makeNotifications(state: MockState): NotificationRow[] {
   // Params as Notifier.raise() writes them (src/engine/notify.ts: findingParams and the summaries).
   const fp = (f: Finding | undefined, projectName: string) => ({ projectName, refId: f!.refId, priority: f!.priority, kind: f!.kind, ecosystem: f!.component?.ecosystem ?? "", package: f!.component?.name ?? "", version: f!.component?.version ?? "", ...(f!.fixedVersion ? { fixedVersion: f!.fixedVersion } : {}) });
   const rows: NotificationRow[] = [
-    { id: 1, ts: n - 25 * MIN, level: "alert", code: "finding.new_p1", projectId: f1!.projectId, findingId: f1!.id, params: fp(f1, "sklep-web"), readAt: null },
+    { id: 1, ts: n - 25 * MIN, level: "alert", code: "finding.new_p1", projectId: f1!.projectId, findingId: f1!.id, params: fp(f1, "acme-shop"), readAt: null },
     { id: 2, ts: n - 38 * MIN, level: "warn", code: "feed.failed", projectId: null, findingId: null, params: { feedId: "osv:Go", errorCode: "feed.http_status" }, readAt: null },
-    { id: 3, ts: n - 26 * HOUR, level: "alert", code: "finding.new_p1", projectId: f2!.projectId, findingId: null, params: { projectName: "api-platnosci", count: 3, priority: "P1", summary: "first_scan" }, readAt: null },
-    { id: 4, ts: n - 2 * DAY, level: "warn", code: "finding.overdue", projectId: f3!.projectId, findingId: f3!.id, params: fp(f3, "sklep-web"), readAt: n - DAY },
-    { id: 5, ts: n - 3 * DAY, level: "alert", code: "scan.blocked", projectId: f2!.projectId, findingId: null, params: { projectName: "api-platnosci", blockAt: "P1", P1: 3, P2: 1 }, readAt: n - 2 * DAY },
+    { id: 3, ts: n - 26 * HOUR, level: "alert", code: "finding.new_p1", projectId: f2!.projectId, findingId: null, params: { projectName: "acme-payments-api", count: 3, priority: "P1", summary: "first_scan" }, readAt: null },
+    { id: 4, ts: n - 2 * DAY, level: "warn", code: "finding.overdue", projectId: f3!.projectId, findingId: f3!.id, params: fp(f3, "acme-shop"), readAt: n - DAY },
+    { id: 5, ts: n - 3 * DAY, level: "alert", code: "scan.blocked", projectId: f2!.projectId, findingId: null, params: { projectName: "acme-payments-api", blockAt: "P1", P1: 3, P2: 1 }, readAt: n - 2 * DAY },
   ];
   state.ids.notification = 6;
   return rows;
@@ -1174,7 +1199,7 @@ export function overview(state: MockState): Overview {
     light,
     open,
     overdue,
-    projects: statuses.map((s) => ({ id: s.project.id, name: s.project.name, path: s.project.path, kind: s.project.kind, lastScanAt: s.project.lastScanAt, light: s.light, open: s.open, overdue: s.overdue, components: s.components, blocked: s.blocked, blockReasons: s.blockReasons ?? [], lastScanStatus: s.lastScanStatus ?? null })),
+    projects: statuses.map((s) => ({ id: s.project.id, name: s.project.name, path: s.project.path, kind: s.project.kind, lastScanAt: s.project.lastScanAt, light: s.light, open: s.open, overdue: s.overdue, components: s.components, blocked: s.blocked, blockReasons: s.blockReasons ?? [], lastScanStatus: s.lastScanStatus ?? null, stale: s.project.kind === "repo" ? (s.stale ?? false) : false })),
     feeds: {
       total: enabled.length,
       ok: enabled.filter((f) => f.status === "ok" || f.status === "running").length,
@@ -1190,7 +1215,7 @@ export function overview(state: MockState): Overview {
 }
 
 export function listItem(state: MockState, a: AdvisoryDetail): AdvisoryListItem {
-  const { details: _d, cvssVector: _v, feedId: _f, aliases, affected, references: _r, kev, epss, cweInfo: _c, links: _l, local, origin: _o, ...row } = a;
+  const { details: _d, cvssVector: _v, feedId: _f, aliases, affected, references: _r, kev, epss, cweInfo: _c, links: _l, local, origin: _o, cveData: _cd, enriched: _en, ...row } = a;
   void state;
   return {
     ...row,
@@ -1240,7 +1265,8 @@ export function checkPackages(state: MockState, queries: PackageQuery[]): Packag
     const fixes = hits.map((h) => h.fixedVersion).filter((x): x is string => !!x).sort(looseCompare);
     const notes: string[] = [];
     if (feedInfo.status === "stale") notes.push("feed.stale");
-    if (name === "reqeusts") notes.push("name.similar_to:requests");
+    const lookalike = name === "reqeusts" ? { name: "requests", rule: "edit" as const, distance: 1, sources: ["advisories" as const], privateName: false } : null;
+    if (lookalike) notes.push(`name.lookalike:${lookalike.name}`);
     if (!q.version) notes.push("version.missing");
     return {
       query: q,
@@ -1250,6 +1276,7 @@ export function checkPackages(state: MockState, queries: PackageQuery[]): Packag
       safeVersion: hits.some((h) => h.malicious) ? null : fixes[fixes.length - 1] ?? null,
       feedAgeMinutes: feedInfo.lastSuccessAt ? Math.round((state.now - feedInfo.lastSuccessAt) / MIN) : null,
       notes,
+      lookalike,
     };
   });
 }

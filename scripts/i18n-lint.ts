@@ -9,6 +9,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { stringLiterals, stripComments } from "./js-scan.ts";
 
 export interface I18nIssue {
   level: "error" | "warn";
@@ -44,16 +45,12 @@ function walk(dir: string, ext: string): string[] {
 
 const load = (p: string): Promise<any> => import(pathToFileURL(p).href);
 
-/** String literals in a JS source ("…", '…', and template heads up to the first ${). */
-export function stringLiterals(src: string): string[] {
-  const out: string[] = [];
-  const re = /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\$]|\\.|\$(?!\{))*)(?:`|\$\{)/g;
-  for (const m of src.matchAll(re)) out.push(m[1] ?? m[2] ?? m[3] ?? "");
-  return out;
-}
+// The tokenizer lives in scripts/js-scan.ts (shared with the network-surface test); re-exported for the tests.
+export { scanSource, stringLiterals, stripComments } from "./js-scan.ts";
 
 /** Prefixes of keys built at runtime: "prefix." + x, `prefix.${x}`, tCode("prefix.", …). */
-export function dynamicPrefixes(src: string): string[] {
+export function dynamicPrefixes(source: string): string[] {
+  const src = stripComments(source);
   const out = new Set<string>();
   for (const m of src.matchAll(/["'`]([a-zA-Z][\w]*(?:\.[\w]+)*\.)["']\s*\+/g)) out.add(m[1]!);
   for (const m of src.matchAll(/`([a-zA-Z][\w]*(?:\.[\w]+)*\.)\$\{/g)) out.add(m[1]!);
@@ -62,7 +59,8 @@ export function dynamicPrefixes(src: string): string[] {
 }
 
 /** Literal keys passed directly to t() or has(). */
-export function literalKeys(src: string): string[] {
+export function literalKeys(source: string): string[] {
+  const src = stripComments(source);
   const out: string[] = [];
   for (const m of src.matchAll(/\b(?:t|has)\(\s*"([a-zA-Z][\w]*(?:\.[\w-]+)+)"\s*[,)]/g)) out.push(m[1]!);
   return out;
@@ -71,7 +69,8 @@ export function literalKeys(src: string): string[] {
 const LETTERS = /[a-ząćęłńóśźż]{2,}/;
 
 /** Hardcoded user-facing text: literal values of text-like props, textContent and toast(). */
-export function hardcoded(src: string): string[] {
+export function hardcoded(source: string): string[] {
+  const src = stripComments(source);
   const out: string[] = [];
   const props = /(?:\btext|\bplaceholder|\btitle|"aria-label"|\balt|\blabel)\s*:\s*"((?:[^"\\\n]|\\.)*)"/g;
   for (const m of src.matchAll(props)) {

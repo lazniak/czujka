@@ -18,10 +18,11 @@ import type {
   Stats,
 } from "../core/contracts.ts";
 import { VERSION } from "../core/config.ts";
-import { getSetting, logEvent, parseJson, pruneEvents, setSetting, tx } from "../core/db.ts";
+import { getSetting, logEvent, parseJson, pruneEvents, setSetting, tx, updateEventData } from "../core/db.ts";
 import { baseEcosystem, resolveEcosystem } from "../core/ecosystems.ts";
 import {
   CzujkaError,
+  FINDING_FIX_REASONS,
   type Component,
   type ConfigHit,
   type ConfigRuleInfo,
@@ -42,11 +43,13 @@ import {
   type ScanWarning,
   type SelfCheckReport,
 } from "../core/types.ts";
-import { buildCandidates, warmMatches, componentFrom, inventoryComponents, KevApps, normalizeComponents, type CompRow } from "./candidates.ts";
+import { progressThrottle, scanPercent, type ScanPhase, type ScanProgress } from "../core/bus.ts";
+import { buildCandidates, buildCandidatesSteps, warmMatches, componentFrom, inventoryComponents, KevApps, normalizeComponentsSteps, type CompRow } from "./candidates.ts";
 import { EolIndex, Matcher, Queries, eolRowFrom } from "./match.ts";
 import { Notifier, notificationFrom } from "./notify.ts";
 import { PublicData } from "./public.ts";
 import { DATA_MISSING, DATA_MISSING_CODES, GATE_EXEMPT, dataGaps, exemptSet } from "./gate.ts";
+import { REVIEW_EXPIRED, effectiveGuidelines, migrateReviewDates, reviewDate, reviewExpired, reviewItems, withReviewDates } from "./review.ts";
 import {
   AGENT_ACCEPT_LIMIT,
   AGENT_ACCEPT_NOTIFICATION,
@@ -60,9 +63,10 @@ import {
   type RiskVia,
 } from "./risk.ts";
 import { cycloneDx } from "./sbom.ts";
+import { LookalikeIndex } from "./lookalike.ts";
 import { SearchIndex } from "./search.ts";
 import { StatsJob } from "./stats.ts";
-import { FindingStore, findingFrom, projectFrom, ruleFor, scopeKeyOf, type FindingRaw, type ProjectRaw, type ReconcileScope } from "./store.ts";
+import { FindingStore, findingFrom, projectFrom, ruleFor, scopeKeyOf, type Candidate, type FindingRaw, type ProjectRaw, type ReconcileScope } from "./store.ts";
 import {
   PRIORITY_RANK,
   clampLimit,
@@ -75,10 +79,12 @@ import {
   localDate,
   newProjectId,
 } from "./util.ts";
-import { resolveLocalPath } from "../core/localpath.ts";
+import { pathRaceError, readVerifiedFile, resolveLocalPath } from "../core/localpath.ts";
 import { INCOMPLETE_WARNING_CODES, isIncomplete } from "../scan/incomplete.ts";
+import { fingerprint } from "../scan/walk.ts";
 import { validateGuidelines, validateIgnore, validateProjectInput, validateReason, validateUntil, type ValidProjectInput } from "./validate.ts";
 
+import { createOrders } from "./orders.ts";
 export { computePriority, dueAt } from "./priority.ts";
 export type { PriorityInput, PriorityResult } from "./priority.ts";
 export { buildFtsQuery } from "./fts.ts";
@@ -102,18 +108,37 @@ const PARTIAL_WARNING = /fail|error|too_large|limit|truncat|denied/i;
 const INFO_WARNINGS: ReadonlySet<string> = new Set(["lockfile.missing", "scan.rules_capped", "scan.outside_root", "scan.reparse_point", "file.device_name", "feed_disabled_by_user", GATE_EXEMPT]);
 /** U-23: warning, gate reason and audit code for a source file with open findings that the scan no longer reads. */
 export const SOURCE_VANISHED = "source.vanished";
+/** V-13: an agent's note-only changes of one project in this window share one counting event row. */
+export const NOTE_EVENT_WINDOW_MS = 10 * 60_000;
+/** V-06: notification and security event for a malicious-package finding closed by its source, not by the project. */
+export const MALICIOUS_CLOSED = "finding.malicious_closed";
 /** S-18: scans run one at a time; this many may wait. */
 const SCAN_PARALLEL = 1;
 const SCAN_QUEUE_MAX = 8;
 /** A background rematch gives the event loop back after about this long. */
 const REMATCH_SLICE_MS = 40;
+/** V-03: component rows written per transaction and read per page while a scan stores a huge lockfile. */
+const COMPONENT_CHUNK = 2000;
 
 const notFound = (code: string, data: Record<string, unknown> = {}) => new CzujkaError(code, 404, data);
 /** U-06: above this many read files or walked folders a project's state is never proven fresh. */
 const STALE_FILES_MAX = 5000;
 const STALE_DIRS_MAX = 5000;
+/** U-06: most bytes of read files one freshness check hashes; a project with more is stale (scan it). */
+const STALE_HASH_BYTES = 128 * 1024 * 1024;
+/**
+ * Project lists (GET /projects, overview) prove freshness within this much time per list; a project not reached
+ * gets stale: null ("not checked", never green). A proven-stale result is kept until the next scan; a fresh one is
+ * reused for STALE_LIST_TTL_MS.
+ */
+const STALE_LIST_BUDGET_MS = 250;
+const STALE_LIST_TTL_MS = 5_000;
+/** Setting that records the one-time migration giving review dates to loosening guidelines (review.ts). */
+const REVIEW_MIGRATION_KEY = "migration.reviewDates";
 
 const WIN = process.platform === "win32";
+/** File systems where a folder's path can be written in any letter case (V-02). */
+const CASE_INSENSITIVE_FS = WIN || process.platform === "darwin";
 /** Relative path for comparisons: forward slashes, no leading "./" or trailing "/", case folded on Windows. */
 function foldRel(p: string): string {
   const s = p.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
@@ -152,7 +177,17 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
   } catch (e) {
     log.warn("search index step failed", { error: String(e) });
   }
-  const pub = new PublicData({ db, q, scanner, feeds, now: () => core.now(), search });
+  // Well-known package names for typosquatting hints (lookalike.ts): a small database is read here at once, a full one
+  // in the background after start(). Project names are re-read after every scan or project change.
+  const lookalike = new LookalikeIndex(db);
+  try {
+    lookalike.runFor(30);
+  } catch (e) {
+    log.warn("lookalike index step failed", { error: String(e) });
+  }
+  bus.on("scan.finished", () => lookalike.markProjects());
+  bus.on("project.changed", () => lookalike.markProjects());
+  const pub = new PublicData({ db, q, scanner, feeds, now: () => core.now(), search, lookalike });
   const statsJob = new StatsJob(db, search, () => core.now());
   search.onReady = () => statsJob.invalidate();
 
@@ -162,14 +197,24 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
   /** Scans created but not yet given the slot (waiting for the slot or for the same project's running scan). */
   let scanQueued = 0;
   const scanWaiting: Array<() => void> = [];
+  /** stop() aborts the project scans running now (the scanner terminates their worker, U-22); later scans get a new one. */
+  let scanAbort = new AbortController();
   const watchFiles = new Map<string, string[]>();
+  /** U-06: content fingerprints of the files the last scan read (ScanResult.fingerprints); null = times only. */
+  const watchPrints = new Map<string, Record<string, string> | null>();
   /** U-06: folders the last scan of this daemon run walked (ScanResult.dirs); absent = freshness cannot be proven. */
   const watchDirs = new Map<string, { dirs: string[]; truncated: boolean }>();
   const watchChecked = new Map<string, number>();
   /** T-01: wall-clock time each project's last successful scan started (file times are wall-clock too). */
   const scanWall = new Map<string, number>();
+  /** Freshness proofs per project (with the scanWall of the scan they belong to); a stale one stays until the next scan. */
+  const staleCache = new Map<string, { since: number; stale: boolean; at: number }>();
+  /** The earliest review date of the exclude and disabledRules a project's last scan obeyed (review.ts). */
+  const scanReviewEnd = new Map<string, string>();
 
   const today = () => localDate(core.now());
+  /** The guidelines the gate obeys today: loosening settings past their review date are left out (review.ts). */
+  const eff = (p: Project): Guidelines => effectiveGuidelines(p.guidelines, today());
   const vctx = (actor: string, existing?: Guidelines["ignores"]) => ({ today: today(), now: core.now(), actor, existing });
 
   // ------------------------------------------------------------ statements
@@ -185,6 +230,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     updateProject: db.query<unknown, [string, string | null, string, string, string, number, string]>(
       "UPDATE project SET name = ?, path = ?, exposure = ?, criticality = ?, guidelines = ?, updated_at = ? WHERE id = ?",
     ),
+    adoptProject: db.query<unknown, [string, string]>("UPDATE project SET created_by = ? WHERE id = ?"),
     scanDone: db.query<unknown, [number, string, string]>("UPDATE project SET last_scan_at = ?, last_scan_status = ? WHERE id = ?"),
     scanStatus: db.query<unknown, [string, string]>("UPDATE project SET last_scan_status = ? WHERE id = ?"),
     upsertComponent: db.query<{ id: number }, [string, string, string, string | null, string | null, string, string, number, number, string | null, number, number]>(
@@ -194,8 +240,15 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
        DO UPDATE SET spec = excluded.spec, kind = excluded.kind, direct = excluded.direct, dev = excluded.dev, purl = excluded.purl, last_seen = excluded.last_seen
        RETURNING id`,
     ),
-    dropUnseen: db.query<unknown, [string, string]>("DELETE FROM component WHERE project_id = ? AND id NOT IN (SELECT value FROM json_each(?))"),
     componentsOf: db.query<CompRow, [string]>("SELECT * FROM component WHERE project_id = ? ORDER BY ecosystem, name, version, source_file"),
+    // V-03: the same order (a stored version is never ""), page by page along the unique index
+    componentsFirst: db.query<CompRow, [string, number]>(
+      "SELECT * FROM component WHERE project_id = ? ORDER BY ecosystem, name, ifnull(version, ''), source_file LIMIT ?",
+    ),
+    componentsAfter: db.query<CompRow, [string, string, string, string, string, number]>(
+      "SELECT * FROM component WHERE project_id = ? AND (ecosystem, name, ifnull(version, ''), source_file) > (?, ?, ?, ?) ORDER BY ecosystem, name, ifnull(version, ''), source_file LIMIT ?",
+    ),
+    dropIds: db.query<unknown, [string, string]>("DELETE FROM component WHERE project_id = ? AND id IN (SELECT value FROM json_each(?))"),
     countComponents: db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM component WHERE project_id = ?"),
     openCounts: db.query<{ priority: string; n: number }, [string]>(
       "SELECT priority, count(*) AS n FROM finding WHERE project_id = ? AND status IN ('open','acknowledged') GROUP BY priority",
@@ -225,7 +278,24 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     compKinds: db.query<{ ecosystem: string; kind: string }, [string]>("SELECT DISTINCT ecosystem, kind FROM component WHERE project_id = ?"),
     lastWarnings: db.query<{ w: string }, [string]>("SELECT last_scan_warnings AS w FROM project WHERE id = ?"),
     setWarnings: db.query<unknown, [string, string]>("UPDATE project SET last_scan_warnings = ? WHERE id = ?"),
+    advWithdrawn: db.query<{ withdrawn: number | null }, [string]>("SELECT withdrawn FROM advisory WHERE id = ?"),
+    tombstoneAt: db.query<{ vanished_at: number }, [string]>("SELECT vanished_at FROM advisory_tombstone WHERE id = ?"),
   };
+
+  // V-03: what statusOf needs from a project's component rows (ecosystems and kinds, the count). Two full passes over
+  // a huge project's rows on every status and list call held the event loop. Every write to a project's components
+  // drops its entry (componentsChanged); a scan refills it from the rows it has just read. compGen counts the writes.
+  const compStats = new Map<string, { kinds: Array<{ ecosystem: string; kind: string }>; count: number }>();
+  const compGen = new Map<string, number>();
+  function componentsChanged(projectId: string): void {
+    compStats.delete(projectId);
+    compGen.set(projectId, (compGen.get(projectId) ?? 0) + 1);
+  }
+  function compStatsOf(projectId: string): { kinds: Array<{ ecosystem: string; kind: string }>; count: number } {
+    let st = compStats.get(projectId);
+    if (!st) compStats.set(projectId, (st = { kinds: sql.compKinds.all(projectId), count: sql.countComponents.get(projectId)!.n }));
+    return st;
+  }
 
   // ------------------------------------------------------------ projects
 
@@ -258,7 +328,10 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     let isDir = false;
     try {
       isDir = statSync(real).isDirectory();
-    } catch {
+    } catch (e) {
+      // S-13: gone since the path check (deleted or swapped): the folder does not exist, which is not "not a folder"
+      const code = e && typeof e === "object" && "code" in e ? e.code : "";
+      if (code === "ENOENT" || code === "ENOTDIR") throw new CzujkaError("project.path_not_found", 400, { field: "path" });
       isDir = false;
     }
     if (!isDir) throw new CzujkaError("project.path_not_dir", 400, { field: "path" });
@@ -269,12 +342,23 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     return real;
   }
 
-  function findByPath(path: string): Project | null {
+  /**
+   * V-02 (fifth review): the project at a folder. On Windows and macOS a path that differs only in letter case names
+   * the same folder (a folder renamed by case keeps its project), so it is never a second, unrelated project there.
+   */
+  function rowByPath(path: string): ProjectRaw | null {
     const direct = sql.projectByPath.get(path);
+    if (direct || !CASE_INSENSITIVE_FS) return direct ?? null;
+    const want = path.toLowerCase();
+    return sql.projectsAll.all().find((r) => r.kind === "repo" && typeof r.path === "string" && r.path.toLowerCase() === want) ?? null;
+  }
+
+  function findByPath(path: string): Project | null {
+    const direct = rowByPath(path);
     if (direct) return projectFrom(direct);
     if (!isAbsolute(path)) return null;
     try {
-      const r = sql.projectByPath.get(resolveLocalPath(path));
+      const r = rowByPath(resolveLocalPath(path));
       return r ? projectFrom(r) : null;
     } catch {
       return null;
@@ -287,34 +371,91 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
    * STALE_DIRS_MAX) and every file it read (within STALE_FILES_MAX), and none of those folders and files changed,
    * vanished or became a link since that scan started. Anything else (never scanned, restart, no folder list, a limit
    * hit, the folder gone or not local, any error) is stale. Folders are checked before files, from the root down,
-   * with lstat (no link is followed; T-08).
+   * with lstat (no link is followed; T-08). A change is a modification or change time (ctime: content, rename,
+   * attributes; a copy with kept times or an archive unpacked over the project sets it, round 6) after the scan
+   * started, and for files the content too: the size and SHA-256 of the bytes must equal the fingerprint the scan
+   * took (ScanResult.fingerprints), so a file whose time was set back is still found. A file read through a link the
+   * walk followed (U-19) is compared by content at its real path inside the root. Past STALE_HASH_BYTES of files to
+   * hash, or a file without a fingerprint while the scan gave them, the state is stale. A scan result without
+   * fingerprints at all (a stand-in scanner) is checked by times only.
    */
   function isStale(p: Project): boolean {
+    return staleCheck(p, Infinity) ?? true;
+  }
+
+  /**
+   * isStale with a deadline (a performance.now() value): null when the deadline passed before an answer was proven.
+   * list: a fresh proof up to STALE_LIST_TTL_MS old is reused (lists only; a single project is always checked now).
+   * Also stale: the last scan skipped paths or rules (exclude, disabledRules) whose review date has passed since, so
+   * what it did not read must be read now (review.ts).
+   */
+  function staleCheck(p: Project, deadline: number, list = false): boolean | null {
     if (p.kind !== "repo" || !p.path) return false;
     if (p.lastScanAt === null) return true;
     const since = scanWall.get(p.id);
     const files = watchFiles.get(p.id);
     const seen = watchDirs.get(p.id);
     if (since === undefined || !files || !seen || seen.truncated || files.length > STALE_FILES_MAX) return true;
+    const end = scanReviewEnd.get(p.id);
+    if (end !== undefined && reviewExpired(end, today())) return true;
+    const cached = staleCache.get(p.id);
+    if (cached && cached.since === since && (cached.stale || (list && Date.now() - cached.at < STALE_LIST_TTL_MS))) return cached.stale;
     let root: string;
     try {
       root = resolveLocalPath(p.path);
     } catch {
       return true;
     }
+    const remember = (stale: boolean): boolean => {
+      staleCache.set(p.id, { since, stale, at: Date.now() });
+      return stale;
+    };
     const dirs = seen.dirs;
     const dirSet = new Set(dirs.map((d) => foldRel(d)));
-    if (!dirSet.has("")) return true;
-    for (const f of files) if (!dirSet.has(foldRel(f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : ""))) return true;
-    for (const rel of [...dirs, ...files]) {
+    if (!dirSet.has("")) return remember(true);
+    for (const f of files) if (!dirSet.has(foldRel(f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : ""))) return remember(true);
+    const prints = watchPrints.get(p.id) ?? null;
+    let n = 0;
+    for (const rel of dirs) {
+      if ((++n & 63) === 0 && performance.now() > deadline) return null;
       try {
         const st = lstatSync(rel ? join(root, rel) : root);
-        if (st.isSymbolicLink() || st.mtimeMs > since) return true;
+        if (st.isSymbolicLink() || st.mtimeMs > since || st.ctimeMs > since) return remember(true);
       } catch {
-        return true; // gone, or not readable
+        return remember(true); // gone, or not readable
       }
     }
-    return false;
+    let hashed = 0;
+    for (const rel of files) {
+      if ((++n & 15) === 0 && performance.now() > deadline) return null;
+      try {
+        let abs = join(root, rel);
+        let st = lstatSync(abs);
+        if (st.isSymbolicLink()) {
+          // read through a link the walk followed (U-19): only a target inside the root, compared by content
+          if (!prints) return remember(true);
+          abs = resolveLocalPath(abs);
+          if (!pathInside(root, abs)) return remember(true);
+          st = statSync(abs);
+        }
+        if (!st.isFile() || st.mtimeMs > since || st.ctimeMs > since) return remember(true);
+        if (!prints) continue;
+        const want = prints[rel];
+        if (want === undefined || !want.startsWith(`${st.size}:`)) return remember(true);
+        hashed += st.size;
+        if (hashed > STALE_HASH_BYTES) return remember(true);
+        if (fingerprint(readVerifiedFile(abs, STALE_HASH_BYTES)) !== want) return remember(true);
+      } catch {
+        return remember(true); // gone, or not readable
+      }
+    }
+    return remember(false);
+  }
+
+  /** ProjectStatus.stale for lists: proven within the shared deadline, null when the deadline was reached first. */
+  function listStale(p: Project, deadline: number): boolean | null {
+    if (p.kind !== "repo" || !p.path) return false;
+    return staleCheck(p, deadline, true);
   }
 
   function changed(projectId: string, change: "created" | "updated" | "deleted") {
@@ -328,7 +469,8 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     // an agent cannot bring accepted risks along with a project it registers (N-04)
     guardAgentIgnores(null, v.guidelines, actor);
     const name = v.name ?? (path ? basename(path) || path : kind === "system" ? hostname() || "system" : kind);
-    sql.insertProject.run(id, name, path, kind, v.exposure ?? "internal", v.criticality ?? "normal", JSON.stringify(v.guidelines ?? {}), now, now, actor);
+    const guidelines = withReviewDates(null, v.guidelines ?? {}, { today: today(), human: !isAgentActor(actor) });
+    sql.insertProject.run(id, name, path, kind, v.exposure ?? "internal", v.criticality ?? "normal", JSON.stringify(guidelines), now, now, actor);
     logEvent(db, "admin", "project.created", { projectId: id, kind }, { actor });
     if (v.guidelines) logEvent(db, "admin", "guidelines.changed", { projectId: id, fields: Object.keys(v.guidelines) }, { actor });
     changed(id, "created");
@@ -440,27 +582,52 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     if (v.path !== undefined && p.kind === "repo") {
       if (!v.path) throw new CzujkaError("project.path_required", 400, { field: "path" });
       path = resolveDir(v.path);
-      const other = sql.projectByPath.get(path);
+      const other = rowByPath(path);
       if (other && other.id !== p.id) throw new CzujkaError("project.path_taken", 409, { field: "path", projectId: other.id });
     } else if (v.path && p.kind !== "repo") {
       throw new CzujkaError("project.path_not_allowed", 400, { field: "path" });
     }
+    // review dates of the settings that loosen the gate: a person sets and renews them, an agent never extends one
+    const nextGuidelines = v.guidelines ? withReviewDates(p.guidelines, v.guidelines, { today: today(), human: !isAgentActor(actor) }) : p.guidelines;
     const next = {
       name: v.name ?? p.name,
       exposure: v.exposure ?? p.exposure,
       criticality: v.criticality ?? p.criticality,
-      guidelines: v.guidelines ?? p.guidelines,
+      guidelines: nextGuidelines,
     };
     const fields: string[] = [];
     if (next.name !== p.name) fields.push("name");
     if (path !== p.path) fields.push("path");
     if (next.exposure !== p.exposure) fields.push("exposure");
     if (next.criticality !== p.criticality) fields.push("criticality");
-    const guidelinesChanged = v.guidelines !== undefined && JSON.stringify(v.guidelines) !== JSON.stringify(p.guidelines);
+    const guidelinesChanged = v.guidelines !== undefined && JSON.stringify(nextGuidelines) !== JSON.stringify(p.guidelines);
     if (guidelinesChanged) fields.push("guidelines");
     if (fields.length === 0) return p;
     sql.updateProject.run(next.name, path, next.exposure, next.criticality, JSON.stringify(next.guidelines), core.now(), p.id);
+    // V-13: an agent that only rewrites the note (no gate setting) gets one counting row per project and
+    // NOTE_EVENT_WINDOW_MS, not two rows per call, so it cannot push other rows out of the panel's view
+    const noteOnly = isAgentActor(actor) && guidelinesChanged && fields.length === 1 && JSON.stringify({ ...nextGuidelines, note: null }) === JSON.stringify({ ...p.guidelines, note: null });
+    if (noteOnly) {
+      const prev = db
+        .query<{ id: number; data: string }, [string, number, string]>(
+          "SELECT id, data FROM event WHERE kind = 'admin' AND code = 'guidelines.changed' AND actor = ? AND ts > ? AND json_extract(data, '$.projectId') = ? AND json_extract(data, '$.noteOnly') = 1 ORDER BY id DESC LIMIT 1",
+        )
+        .get(actor, core.now() - NOTE_EVENT_WINDOW_MS, p.id);
+      if (prev) {
+        const d = parseJson<Record<string, unknown>>(prev.data, {});
+        updateEventData(db, prev.id, { ...d, count: (typeof d.count === "number" ? d.count : 1) + 1 });
+      } else logEvent(db, "admin", "guidelines.changed", { projectId: p.id, ignores: (next.guidelines.ignores ?? []).length, noteOnly: true, count: 1 }, { actor });
+      changed(p.id, "updated");
+      return requireProject(p.id);
+    }
     logEvent(db, "admin", "project.updated", { projectId: p.id, fields }, { actor });
+    // V-01 (fifth review): a person who changes a project an agent registered makes it the person's. It is then never
+    // pruned as an agent's project whose folder is gone, so moving the folder away for one scan cannot erase the
+    // person's settings (the folder would come back as a new project with the defaults).
+    if (isAgentActor(p.createdBy) && (actor === "panel" || actor === "cli")) {
+      sql.adoptProject.run(actor, p.id);
+      logEvent(db, "admin", "project.adopted", { projectId: p.id, from: String(p.createdBy).slice(0, 200) }, { actor });
+    }
     if (guidelinesChanged) logEvent(db, "admin", "guidelines.changed", { projectId: p.id, ignores: (next.guidelines.ignores ?? []).length }, { actor });
     changed(p.id, "updated");
     const updated = requireProject(p.id);
@@ -483,7 +650,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
   /** Ecosystems of the project's stored components without usable data, checked against the feeds as they are now. */
   function gapsOf(p: Project, list: FeedInfo[] | null): ScanWarning[] {
     if (p.lastScanAt === null) return [];
-    return dataGaps(sql.compKinds.all(p.id), list, core.now(), { exempt: exemptSet(p.guidelines.gateExemptEcosystems) });
+    return dataGaps(compStatsOf(p.id).kinds, list, core.now(), { exempt: exemptSet(eff(p).gateExemptEcosystems) });
   }
 
   function statusOf(p: Project, list: FeedInfo[] | null | undefined = undefined): ProjectStatus {
@@ -491,7 +658,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     const open = emptyPriorityCounts();
     for (const r of sql.openCounts.all(p.id)) if (isPriority(r.priority)) open[r.priority] = r.n;
     const overdue = sql.overdueCount.get(p.id, now)!.n;
-    const components = sql.countComponents.get(p.id)!.n;
+    const components = compStatsOf(p.id).count;
     const m = new Matcher(q, scanner);
     const top = sql.topFindings.all(p.id).map((r) => enrich(findingFrom(r), m));
     const warnings = parseJson<ScanWarning[]>(sql.lastWarnings.get(p.id)?.w, []);
@@ -515,6 +682,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       blockReasons,
       lastScanStatus: p.lastScanStatus,
       lastScanWarnings: warnings,
+      reviews: reviewItems(p.guidelines, today()),
       top,
     };
   }
@@ -546,7 +714,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
    * gate whatever the guidelines say (a scan that saw nothing is not a clean scan).
    */
   function blockReasonsOf(p: Project, open: Record<Priority, number>, warnings: ScanWarning[], gaps: ScanWarning[]): string[] {
-    const at = p.guidelines.blockAt ?? "P1";
+    const at = eff(p).blockAt ?? "P1";
     const out: string[] = [];
     if (at !== "never" && (Object.keys(open) as Priority[]).some((k) => open[k] > 0 && PRIORITY_RANK[k] <= PRIORITY_RANK[at])) out.push("findings");
     if (p.lastScanStatus === "error") out.push("scan.failed");
@@ -581,19 +749,121 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     return sql.componentsOf.all(projectId).map(componentFrom);
   }
 
+  /**
+   * "Withdrawn by source" (schema 5): when every advisory of a vulnerability finding is withdrawn in its record or
+   * vanished from its source (tombstone), the latest time of that; null when any of them is still there (or unknown).
+   * presentKeys (scans): only for a component that is still installed in the same version, otherwise the closure is
+   * the project's doing (version.changed, package.removed, ...).
+   */
+  function withdrawnResolver(presentKeys?: ReadonlySet<string>): (f: Finding) => number | null {
+    return (f) => {
+      if (presentKeys) {
+        const k = scopeKeyOf(f.component);
+        if (!k || !presentKeys.has(k)) return null;
+      }
+      const raw = Array.isArray(f.evidence.advisories) ? (f.evidence.advisories as unknown[]) : [f.refId];
+      const ids = raw.filter((x): x is string => typeof x === "string" && x.length > 0).slice(0, 50);
+      if (!ids.length) return null;
+      let at = 0;
+      for (const id of ids) {
+        const a = sql.advWithdrawn.get(id);
+        const t = a ? a.withdrawn : (sql.tombstoneAt.get(id)?.vanished_at ?? null);
+        if (t === null || t === undefined) return null;
+        at = Math.max(at, t);
+      }
+      return at;
+    };
+  }
+
   function tools(m: Matcher) {
     const now = core.now();
     return { matcher: m, eol: new EolIndex(q), kevApps: new KevApps(db, now), now, epssOf: (c: string) => q.epssById.get(c)?.score ?? null };
   }
 
-  /** keepUnseen: an incomplete scan adds what it read but never forgets components it could not see. */
-  function storeComponents(projectId: string, comps: Component[], now: number, keepUnseen = false, keepIds: number[] = []): void {
-    const keep: number[] = [...keepIds];
-    for (const c of comps) {
-      const r = sql.upsertComponent.get(projectId, c.ecosystem, c.name, c.version, c.spec ?? null, c.kind, c.sourceFile, c.direct ? 1 : 0, c.dev ? 1 : 0, c.purl ?? null, now, now);
-      if (r) keep.push(r.id);
+  /**
+   * Runs a step generator in slices of about REMATCH_SLICE_MS with the event loop free in between (V-03): a huge
+   * lockfile must not stop the panel, MCP and the hook for seconds. Ends with scan.aborted when the engine stops.
+   */
+  async function sliced<T>(gen: Generator<void, T>): Promise<T> {
+    let end = performance.now() + REMATCH_SLICE_MS;
+    for (;;) {
+      const r = gen.next();
+      if (r.done) return r.value;
+      if (performance.now() > end) {
+        await new Promise((res) => setTimeout(res, 0));
+        if (stopped) throw new CzujkaError("scan.aborted", 499);
+        end = performance.now() + REMATCH_SLICE_MS;
+      }
     }
-    if (!keepUnseen) sql.dropUnseen.run(projectId, JSON.stringify(keep));
+  }
+
+  /** A project's components in componentsOf order, read page by page with a yield in between (V-03). */
+  function* componentPages(projectId: string, each: (r: CompRow) => void): Generator<void, void> {
+    let page = sql.componentsFirst.all(projectId, COMPONENT_CHUNK);
+    for (;;) {
+      for (const r of page) each(r);
+      if (page.length < COMPONENT_CHUNK) return;
+      const last = page[page.length - 1]!;
+      yield;
+      page = sql.componentsAfter.all(projectId, last.ecosystem, last.name, last.version ?? "", last.source_file, COMPONENT_CHUNK);
+    }
+  }
+
+  /**
+   * V-03: a scan's component write in short transactions with the event loop free in between, then the rows read
+   * back in componentsOf order. Rows the scan did not see are deleted unless keepUnseen (an incomplete scan keeps
+   * what it could not see) or their file is in keepFiles (a vanished source, U-23). Returns the stored components;
+   * the reconcile transaction runs after this. Scans run one at a time (SCAN_PARALLEL), so nothing else writes these
+   * rows meanwhile; a reader in between sees the old findings with some new rows, never a finding closed early.
+   */
+  async function storeComponentsSliced(
+    projectId: string,
+    comps: Component[],
+    now: number,
+    keepUnseen: boolean,
+    keepFiles: ReadonlySet<string>,
+  ): Promise<Array<Component & { id: number }>> {
+    const keep = new Set<number>();
+    const pause = async () => {
+      await new Promise((res) => setTimeout(res, 0));
+      if (stopped) throw new CzujkaError("scan.aborted", 499);
+    };
+    for (let i = 0; i < comps.length; i += COMPONENT_CHUNK) {
+      if (!rowToProject(projectId)) throw notFound("project.not_found", { id: projectId }); // deleted while storing
+      tx(db, () => {
+        for (const c of comps.slice(i, i + COMPONENT_CHUNK)) {
+          const r = sql.upsertComponent.get(projectId, c.ecosystem, c.name, c.version, c.spec ?? null, c.kind, c.sourceFile, c.direct ? 1 : 0, c.dev ? 1 : 0, c.purl ?? null, now, now);
+          if (r) keep.add(r.id);
+        }
+      });
+      componentsChanged(projectId);
+      if (i + COMPONENT_CHUNK < comps.length) await pause();
+    }
+    const stored: Array<Component & { id: number }> = [];
+    const drop: number[] = [];
+    await sliced(
+      componentPages(projectId, (r) => {
+        if (keepUnseen || keep.has(r.id) || (keepFiles.size > 0 && keepFiles.has(foldRel(r.source_file)))) stored.push(componentFrom(r));
+        else drop.push(r.id);
+      }),
+    );
+    for (let i = 0; i < drop.length; i += COMPONENT_CHUNK) {
+      if (i > 0) await pause();
+      const ids = JSON.stringify(drop.slice(i, i + COMPONENT_CHUNK));
+      tx(db, () => sql.dropIds.run(projectId, ids));
+      componentsChanged(projectId);
+    }
+    return stored;
+  }
+
+  /** What statusOf needs, from the rows a scan has just read (they are what the table holds right after it). */
+  function statsFrom(stored: ReadonlyArray<Component>): { kinds: Array<{ ecosystem: string; kind: string }>; count: number } {
+    const kinds = new Map<string, { ecosystem: string; kind: string }>();
+    for (const c of stored) {
+      const k = `${c.ecosystem}\u0000${c.kind}`;
+      if (!kinds.has(k)) kinds.set(k, { ecosystem: c.ecosystem, kind: c.kind });
+    }
+    return { kinds: [...kinds.values()], count: stored.length };
   }
 
   /** Keeps at most 50; the ones that close the gate (incomplete, missing data) first so the cap never drops them. */
@@ -610,7 +880,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     if (st.blocked && !opts.blockedBefore) {
       notifier.raise("scan.blocked", "alert", {
         projectId: p.id,
-        params: { projectName: p.name, blockAt: p.guidelines.blockAt ?? "P1", P1: st.open.P1, P2: st.open.P2 },
+        params: { projectName: p.name, blockAt: eff(p).blockAt ?? "P1", P1: st.open.P1, P2: st.open.P2 },
         dedupe: `blocked:${p.id}:${core.now()}`,
       });
     }
@@ -623,6 +893,8 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     projects: Project[],
     narrow: { pkgs: Set<string>; eol: boolean; kevApps: boolean } | null,
     matcher?: Matcher,
+    /** V-03: one project's (narrowed) components and their candidates, prepared in slices by rematchInBackground. */
+    prepared?: { comps: Array<Component & { id: number }>; cands: Candidate[] },
   ): { projects: number; newFindings: number; fixedFindings: number } {
     const m = matcher ?? new Matcher(q, scanner);
     const t = tools(m);
@@ -632,20 +904,15 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     let fixedFindings = 0;
     for (const p of projects) {
       if (p.lastScanAt === null) continue;
-      let comps = loadComponents(p.id);
+      let comps = prepared ? prepared.comps : loadComponents(p.id);
       if (narrow) {
-        comps = comps.filter(
-          (c) =>
-            narrow.pkgs.has(`${baseEcosystem(c.ecosystem)}\u0000${c.name}`) ||
-            (narrow.eol && (c.kind === "runtime" || c.kind === "os" || c.kind === "image")) ||
-            (narrow.kevApps && c.kind === "application"),
-        );
+        if (!prepared) comps = comps.filter((c) => inNarrow(narrow, c));
         if (comps.length === 0) continue;
       }
-      const scope: ReconcileScope = { kinds: MATCH_KINDS };
+      const scope: ReconcileScope = { kinds: MATCH_KINDS, withdrawnOf: withdrawnResolver() };
       if (narrow) scope.scopeKeys = new Set(comps.map((c) => scopeKeyOf({ ...c })!));
       const before = statusOf(p).blocked;
-      const res = tx(db, () => store.reconcile(p, buildCandidates(comps, null, t), scope, now));
+      const res = tx(db, () => store.reconcile(p, prepared ? prepared.cands : buildCandidates(comps, null, t), scope, now));
       logFixed(p, res.fixedList, "daemon");
       touched++;
       newFindings += res.inserted.length;
@@ -656,6 +923,15 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
   }
 
   type Narrow = { pkgs: Set<string>; eol: boolean; kevApps: boolean };
+
+  /** A component a narrowed rematch looks at: a touched package, a runtime or image after an EOL change, an application after a KEV change. */
+  function inNarrow(narrow: Narrow, c: Component): boolean {
+    return (
+      narrow.pkgs.has(`${baseEcosystem(c.ecosystem)}\u0000${c.name}`) ||
+      (narrow.eol && (c.kind === "runtime" || c.kind === "os" || c.kind === "image")) ||
+      (narrow.kevApps && c.kind === "application")
+    );
+  }
 
   /** Packages (and EOL / KEV-application flags) touched by the given advisory ids; null = everything. */
   function narrowOf(touchedAdvisories: string[] | undefined): Narrow | null {
@@ -671,6 +947,16 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       .query<{ ecosystem: string; name: string }, [string]>("SELECT DISTINCT ecosystem, name FROM affected WHERE advisory_id IN (SELECT value FROM json_each(?))")
       .all(JSON.stringify([...advIds]));
     for (const r of rows) pkgs.add(`${r.ecosystem}\u0000${r.name}`);
+    // an advisory that vanished has no affected rows any more: its tombstone names the packages (else its findings
+    // would stay open after a narrowed re-match)
+    const tomb = db
+      .query<{ packages: string }, [string]>("SELECT packages FROM advisory_tombstone WHERE id IN (SELECT value FROM json_each(?))")
+      .all(JSON.stringify([...advIds]));
+    for (const r of tomb) {
+      for (const x of parseJson<Array<{ ecosystem?: unknown; name?: unknown }>>(r.packages, [])) {
+        if (x && typeof x.ecosystem === "string" && typeof x.name === "string") pkgs.add(`${x.ecosystem}\u0000${x.name}`);
+      }
+    }
     return { pkgs, eol: [...ids].some((i) => /^eol[:]/i.test(i)), kevApps: cveIds(ids).length > 0 };
   }
 
@@ -691,21 +977,25 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       if (p0.lastScanAt === null) continue;
       const m = new Matcher(q, scanner);
       const t = tools(m);
-      let comps = loadComponents(p0.id);
-      if (narrow) comps = comps.filter((c) => narrow.pkgs.has(`${baseEcosystem(c.ecosystem)}\u0000${c.name}`));
-      let end = performance.now() + REMATCH_SLICE_MS;
-      for (const _step of warmMatches(comps, t)) {
-        if (performance.now() > end) {
-          await new Promise((r) => setTimeout(r, 0));
-          if (stopped) break;
-          end = performance.now() + REMATCH_SLICE_MS;
-        }
+      // V-03: the rows are read in pages and the candidates built in slices; the reconcile uses them only when no
+      // write to the project's components came in between (compGen), else it reloads them as before
+      const gen = compGen.get(p0.id) ?? 0;
+      let comps: Array<Component & { id: number }> = [];
+      let cands: Candidate[];
+      try {
+        await sliced(componentPages(p0.id, (r) => comps.push(componentFrom(r))));
+        if (narrow) comps = comps.filter((c) => inNarrow(narrow, c));
+        await sliced(warmMatches(comps, t));
+        cands = await sliced(buildCandidatesSteps(comps, null, t));
+      } catch (e) {
+        if (e instanceof CzujkaError && e.code === "scan.aborted") break;
+        throw e;
       }
       if (stopped) break;
       // the project may have changed (deleted, scanned) while we yielded: reload; new components are matched now
       const p = rowToProject(p0.id);
       if (!p || p.lastScanAt === null) continue;
-      const r = rematchProjects([p], narrow, m);
+      const r = rematchProjects([p], narrow, m, (compGen.get(p0.id) ?? 0) === gen ? { comps, cands } : undefined);
       touched += r.projects;
       newFindings += r.newFindings;
       fixedFindings += r.fixedFindings;
@@ -747,7 +1037,56 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     return rows.length;
   }
 
+  /**
+   * Review dates of loosening settings that passed: one notification and one event per project, setting and date.
+   * The setting already stopped loosening the gate on that date; this tells the person, who can renew it.
+   */
+  function reviewsExpired(): number {
+    const t = today();
+    let n = 0;
+    for (const raw of sql.projectsAll.all()) {
+      const p = projectFrom(raw);
+      let raised = 0;
+      for (const it of reviewItems(p.guidelines, t)) {
+        if (!it.expired) continue;
+        const row = notifier.raise(REVIEW_EXPIRED, "warn", {
+          projectId: p.id,
+          params: { projectName: p.name, setting: it.key, until: it.until ?? "" },
+          dedupe: `review:${p.id}:${it.key}:${it.until ?? "none"}`,
+        });
+        if (!row) continue;
+        raised++;
+        logEvent(db, "admin", REVIEW_EXPIRED, { projectId: p.id, setting: it.key, until: it.until }, { actor: "daemon", level: "warn" });
+      }
+      if (raised) changed(p.id, "updated");
+      n += raised;
+    }
+    return n;
+  }
+
+  /**
+   * Once per database: loosening settings stored before review dates existed get today + LIMITS.defaultReviewDays
+   * (event guidelines.review_migrated per project), so they keep working that long and then need a person.
+   */
+  function migrateReviews(): void {
+    if (getSetting<string | null>(db, REVIEW_MIGRATION_KEY, null)) return;
+    const t = today();
+    tx(db, () => {
+      for (const raw of sql.projectsAll.all()) {
+        const p = projectFrom(raw);
+        const g = migrateReviewDates(p.guidelines, t);
+        if (!g) continue;
+        sql.updateProject.run(p.name, p.path, p.exposure, p.criticality, JSON.stringify(g), p.updatedAt, p.id);
+        logEvent(db, "admin", "guidelines.review_migrated", { projectId: p.id, reviewBy: g.reviewBy ?? {} }, { actor: "daemon" });
+      }
+      setSetting(db, REVIEW_MIGRATION_KEY, t);
+    });
+  }
+
   // ------------------------------------------------------------ scanning
+
+  /** Progress of the collect step of a scan (files found and read). */
+  type ScanProgressFn = (phase: "walk" | "files", done: number, total: number | null) => void;
 
   interface Collected {
     /** Scanner verdict (isIncomplete); when absent the warning codes decide. */
@@ -759,13 +1098,21 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     ecosystems: string[];
     dirs?: string[];
     dirsTruncated?: boolean;
+    /** U-06: content fingerprint per file read (ScanResult.fingerprints). */
+    fingerprints?: Record<string, string>;
+    /** Earliest review date of the exclude and disabledRules this scan obeyed (its state is stale after that date). */
+    reviewEnd?: string;
   }
 
   /** Open or acknowledged findings per source file (folded), with the file as stored. */
   const openBySource = db.query<{ file: string | null; n: number }, [string]>(
     "SELECT json_extract(component, '$.sourceFile') AS file, count(*) AS n FROM finding WHERE project_id = ? AND status IN ('open','acknowledged') AND component IS NOT NULL GROUP BY file",
   );
-  const compIdsOfFile = db.query<{ id: number; source_file: string }, [string]>("SELECT id, source_file FROM component WHERE project_id = ?");
+
+  /** V-21: packages of the open findings whose component came from one file. */
+  const openPkgsOf = db.query<{ eco: string; name: string; version: string | null }, [string, string]>(
+    "SELECT json_extract(component, '$.ecosystem') AS eco, json_extract(component, '$.name') AS name, json_extract(component, '$.version') AS version FROM finding WHERE project_id = ? AND status IN ('open','acknowledged') AND json_extract(component, '$.sourceFile') = ?",
+  );
 
   /** U-23: the stored warnings of the last scan that name a vanished source. */
   function vanishedWarnings(warnings: readonly ScanWarning[]): ScanWarning[] {
@@ -777,12 +1124,32 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     if (!list.length) return;
     const reasons: Record<string, number> = {};
     for (const x of list) reasons[x.reason] = (reasons[x.reason] ?? 0) + 1;
-    logEvent(db, "admin", "finding.fixed", { projectId: p.id, count: list.length, reasons, findings: list.slice(0, 100) }, { actor });
+    logEvent(db, "admin", "finding.fixed", { projectId: p.id, count: list.length, reasons, findings: list.slice(0, 100).map((x) => ({ id: x.id, refId: x.refId, reason: x.reason })) }, { actor });
+    // V-06: a malicious-package finding closed by its source (record withdrawn, gone, emptied or renamed), not by the
+    // project, is never closed in silence: an alert per finding and a security event, so a person checks the package
+    let raised = 0;
+    for (const x of list) {
+      if (x.kind !== "malicious" || (x.reason !== "advisory.withdrawn" && x.reason !== "advisory.changed")) continue;
+      if (++raised > 100) break;
+      const c = x.component;
+      notifier.raise(MALICIOUS_CLOSED, "alert", {
+        projectId: p.id,
+        findingId: x.id,
+        params: { projectName: p.name, refId: x.refId, kind: "malicious", package: c?.name ?? "", version: c?.version ?? "", ecosystem: c?.ecosystem ?? "", reason: x.reason },
+        dedupe: `malclosed:${x.id}:${core.now()}`,
+        silent: raised > 20, // stored in the panel, no more OS alerts in one pass
+      });
+      logEvent(db, "security", MALICIOUS_CLOSED, { projectId: p.id, findingId: x.id, refId: x.refId, package: c?.name ?? "", reasons: { [x.reason]: 1 } }, { actor, level: "warn" });
+    }
   }
 
-  async function runScan(p: Project, actor: string, collect: () => Promise<Collected>, opts: { confirmVanished?: boolean } = {}): Promise<ScanSummary> {
+  async function runScan(p: Project, actor: string, collect: (onProgress: ScanProgressFn) => Promise<Collected>, opts: { confirmVanished?: boolean } = {}): Promise<ScanSummary> {
     const t0 = performance.now();
     const wallStart = Date.now();
+    // scan.progress: at most 4 a second per phase; phase changes and the last step always go out
+    const progress = progressThrottle<ScanProgress>((x) => bus.emit("scan.progress", x));
+    const step = (phase: ScanPhase, done: number, total: number | null, force = false) =>
+      progress({ projectId: p.id, phase, done, total, percent: scanPercent(phase, done, total) }, force);
     bus.emit("scan.started", { projectId: p.id });
     logEvent(db, "scan", "scan.started", { projectId: p.id, kind: p.kind }, { actor });
     // S-01: a scan that throws changes nothing (components and findings stay) and closes the gate until a full scan
@@ -809,17 +1176,42 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
 
     let got: Collected;
     try {
-      got = await collect();
+      got = await collect((phase, done, total) => step(phase, done, total));
     } catch (e) {
-      const code = e instanceof CzujkaError ? e.code : e && typeof e === "object" && "code" in e && typeof e.code === "string" ? e.code : "scan.error";
+      // S-13: the folder vanished or was swapped while the scan ran: say that, not a raw ENOENT (still fails closed)
+      const raced = p.kind === "repo" && e instanceof Error ? pathRaceError(e, p.path ?? "") : null;
+      const code = raced ? raced.code : e instanceof CzujkaError ? e.code : e && typeof e === "object" && "code" in e && typeof e.code === "string" ? e.code : "scan.error";
       log.warn("scan failed", { projectId: p.id, code });
       return fail(code);
     }
 
+    let comps: Component[];
+    try {
+      // V-03: every pass over the components below runs in slices; a huge lockfile never holds the event loop
+      comps = await sliced(normalizeComponentsSteps(got.components ?? []));
+    } catch (e) {
+      if (e instanceof CzujkaError && e.code === "scan.aborted") return fail(e.code);
+      throw e;
+    }
+    const m = new Matcher(q, scanner);
+    const t = tools(m);
+    // The slow part of matching runs here, outside the write transaction, in slices that let the event loop breathe;
+    // buildCandidates below answers from the matcher's memo.
+    let sliceEnd = performance.now() + REMATCH_SLICE_MS;
+    for (let i = 0; i < comps.length; i++) {
+      step("match", i, comps.length);
+      for (const _step of warmMatches([comps[i]!], t)) {
+        if (performance.now() > sliceEnd) {
+          await new Promise((r) => setTimeout(r, 0));
+          sliceEnd = performance.now() + REMATCH_SLICE_MS;
+        }
+      }
+    }
+    step("store", 0, 1);
+
     const current = rowToProject(p.id);
     if (!current) throw notFound("project.not_found", { id: p.id }); // deleted while scanning
     const warnings: ScanWarning[] = [...(got.warnings ?? [])].slice(0, 200);
-    const comps = normalizeComponents(got.components ?? []);
 
     // The set of downloaded feeds never depends on project content (feeds.ensureEcosystems enables nothing).
     const enabledFeeds: string[] = [];
@@ -828,35 +1220,73 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     const now = core.now();
     const firstScan = current.lastScanAt === null;
     const blockedBefore = firstScan ? false : statusOf(current).blocked;
-    const m = new Matcher(q, scanner);
-    const t = tools(m);
     // S-08: an incomplete scan (a lockfile not read, a limit hit) keeps the components it could not see and closes
     // nothing as fixed: "not read" must never look like "removed".
     const incomplete = got.incomplete ?? warnings.some((w) => INCOMPLETE_WARNING_CODES.has(w.code));
     // U-23: a file that held components with open findings and is neither read nor a source of any component now is
     // "vanished" (moved, renamed, hidden in a skipped folder, deleted). Its components and findings stay and the gate
     // closes (source.vanished) until a person confirms; only then are its findings closed, with that reason.
-    const readNow = new Set<string>([...(got.files ?? []), ...comps.map((c) => c.sourceFile)].map(foldRel));
+    const readNow = new Set<string>();
+    const presentPkgs = new Set<string>();
+    // V-21: every package (ecosystem, name, version) the project holds now, in any file
+    const presentAnywhere = new Set<string>();
+    await sliced(
+      (function* () {
+        let n = 0;
+        for (const f of got.files ?? []) {
+          readNow.add(foldRel(f));
+          if (++n % 500 === 0) yield;
+        }
+        for (const c of comps) {
+          readNow.add(foldRel(c.sourceFile));
+          presentPkgs.add(foldRel(`${c.ecosystem}\u0000${c.name}\u0000${c.sourceFile}`));
+          presentAnywhere.add(`${c.ecosystem}\u0000${c.name}\u0000${c.version ?? ""}`);
+          if (++n % 500 === 0) yield;
+        }
+      })(),
+    );
     const vanished: Array<{ file: string; findings: number }> = [];
     if (!incomplete) {
       for (const r of openBySource.all(current.id)) {
         if (typeof r.file !== "string" || !r.file) continue;
-        if (!readNow.has(foldRel(r.file))) vanished.push({ file: r.file, findings: r.n });
+        if (readNow.has(foldRel(r.file))) continue;
+        // V-21: a file that only moved (a folder renamed and back): every package with an open finding in it is still
+        // in the project in the same version, so its findings go on in the new place and nothing is hidden
+        const moved = openPkgsOf.all(current.id, r.file);
+        if (moved.length > 0 && moved.every((x) => presentAnywhere.has(`${x.eco}\u0000${x.name}\u0000${x.version ?? ""}`))) continue;
+        vanished.push({ file: r.file, findings: r.n });
       }
     }
     const confirmed = vanished.length > 0 && opts.confirmVanished === true;
     const keepFiles = new Set(confirmed ? [] : vanished.map((v) => foldRel(v.file)));
-    const present = {
-      files: new Set([...readNow]),
-      pkgs: new Set(comps.map((c) => foldRel(`${c.ecosystem}\u0000${c.name}\u0000${c.sourceFile}`))),
-      fold: foldRel,
-    };
+    const keys = new Set<string>();
+    const present = { files: readNow, pkgs: presentPkgs, fold: foldRel, versions: keys };
+    // V-03: the component rows are written and read back in slices and the candidates built in slices (from the
+    // matcher's memo); only the reconcile of findings runs in one transaction
+    let stored: Array<Component & { id: number }>;
+    let candidates: Candidate[];
+    try {
+      stored = await storeComponentsSliced(current.id, comps, now, incomplete, keepFiles);
+      await sliced(
+        (function* () {
+          let n = 0;
+          for (const c of stored) {
+            keys.add(scopeKeyOf(c)!);
+            if (++n % 500 === 0) yield;
+          }
+        })(),
+      );
+      candidates = await sliced(buildCandidatesSteps(stored, got.configHits ?? [], t));
+    } catch (e) {
+      if (e instanceof CzujkaError && e.code === "scan.aborted") return fail(e.code);
+      throw e;
+    }
+    const withdrawnOf = withdrawnResolver(keys);
     const res = tx(db, () => {
-      const keepIds = keepFiles.size ? compIdsOfFile.all(current.id).filter((c) => keepFiles.has(foldRel(c.source_file))).map((c) => c.id) : [];
-      storeComponents(current.id, comps, now, incomplete, keepIds);
-      const stored = loadComponents(current.id);
-      return store.reconcile(current, buildCandidates(stored, got.configHits ?? [], t), { kinds: ALL_KINDS, noFix: incomplete, present }, now);
+      if (!rowToProject(current.id)) throw notFound("project.not_found", { id: current.id }); // deleted while storing
+      return store.reconcile(current, candidates, { kinds: ALL_KINDS, noFix: incomplete, present, withdrawnOf }, now);
     });
+    compStats.set(current.id, statsFrom(stored));
     if (confirmed) {
       logEvent(db, "admin", "source.vanished_confirmed", { projectId: current.id, files: vanished.slice(0, 50).map((v) => ({ file: v.file, findings: v.findings })) }, { actor, level: "warn" });
     } else {
@@ -867,7 +1297,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     // N-10: one warning per ecosystem whose components (stored, so also those an incomplete scan kept) have no
     // usable data. Missing data makes the scan partial and closes the gate ("data.missing"), never "clean".
     const exempted: ScanWarning[] = [];
-    const gaps = dataGaps(sql.compKinds.all(current.id), list, now, { exempt: exemptSet(current.guidelines.gateExemptEcosystems), exempted });
+    const gaps = dataGaps(compStatsOf(current.id).kinds, list, now, { exempt: exemptSet(eff(current).gateExemptEcosystems), exempted });
     warnings.push(...gaps, ...exempted);
     const status: ScanSummary["status"] =
       incomplete || gaps.length > 0 || warnings.some((w) => PARTIAL_WARNING.test(w.code) && !INFO_WARNINGS.has(w.code) && !DATA_MISSING_CODES.has(w.code)) ? "partial" : "ok";
@@ -876,10 +1306,14 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     const after = requireProject(current.id);
     const st = afterPass(after, res, { firstScan, blockedBefore }, list);
     watchFiles.set(current.id, (got.files ?? []).slice(0, STALE_FILES_MAX + 1));
+    watchPrints.set(current.id, got.fingerprints ?? null);
     if (Array.isArray(got.dirs)) watchDirs.set(current.id, { dirs: got.dirs.slice(0, STALE_DIRS_MAX), truncated: got.dirsTruncated === true || got.dirs.length > STALE_DIRS_MAX });
     else watchDirs.delete(current.id);
     watchChecked.set(current.id, Date.now());
     scanWall.set(current.id, wallStart);
+    staleCache.delete(current.id);
+    if (got.reviewEnd) scanReviewEnd.set(current.id, got.reviewEnd);
+    else scanReviewEnd.delete(current.id);
 
     const summary: ScanSummary = {
       projectId: current.id,
@@ -894,6 +1328,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       enabledFeeds,
       durationMs: Math.round(performance.now() - t0),
     };
+    step("store", 1, 1, true);
     bus.emit("scan.finished", { projectId: current.id, components: st.components, newFindings: res.inserted.length, fixedFindings: res.fixed, status });
     logEvent(
       db,
@@ -906,7 +1341,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
   }
 
   function scanRepo(p: Project, actor: string, opts: { confirmVanished?: boolean } = {}): Promise<ScanSummary> {
-    return runScan(p, actor, async () => {
+    return runScan(p, actor, async (onProgress) => {
       if (!p.path) throw new CzujkaError("project.path_required", 400);
       let isDir = false;
       try {
@@ -917,8 +1352,16 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
         isDir = false;
       }
       if (!isDir) throw new CzujkaError("project.path_not_found", 400);
-      const r = await scanner.scanPath(p.path, { exclude: p.guidelines.exclude ?? [], disabledRules: p.guidelines.disabledRules ?? [] });
-      return { components: r.components, configHits: r.configHits, warnings: r.warnings, files: r.files, ecosystems: r.ecosystems, incomplete: isIncomplete(r), dirs: r.dirs, dirsTruncated: r.dirsTruncated };
+      // a skipped path or switched-off rule past its review date is read again (fail closed)
+      const g = eff(p);
+      const ends = (["exclude", "disabledRules"] as const)
+        .filter((k) => (g[k] ?? []).length > 0)
+        .map((k) => reviewDate(g, k))
+        .filter((d): d is string => d !== null)
+        .sort();
+      // the scanner walks and parses in a worker thread (U-22); the signal ends it when the engine stops
+      const r = await scanner.scanPath(p.path, { exclude: g.exclude ?? [], disabledRules: g.disabledRules ?? [], onProgress, signal: scanAbort.signal });
+      return { components: r.components, configHits: r.configHits, warnings: r.warnings, files: r.files, ecosystems: r.ecosystems, incomplete: isIncomplete(r), dirs: r.dirs, dirsTruncated: r.dirsTruncated, fingerprints: r.fingerprints, ...(ends.length ? { reviewEnd: ends[0] } : {}) };
     }, opts);
   }
 
@@ -1009,6 +1452,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       [fq.status, "f.status", "status", FINDING_STATUSES],
       [fq.priority, "f.priority", "priority", ["P1", "P2", "P3", "P4"]],
       [fq.kind, "f.kind", "kind", FINDING_KINDS],
+      [fq.fixReason, "f.fix_reason", "fixReason", FINDING_FIX_REASONS],
     ] as const) {
       const l = list(v, field, allowed as readonly string[]);
       if (l && l.length) {
@@ -1090,6 +1534,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     hourlyBusy = true;
     try {
       expireStatuses();
+      reviewsExpired();
       const byProject = new Map<string, Finding[]>();
       for (const r of sql.overdueOpen.all(core.now())) {
         const f = findingFrom(r);
@@ -1128,7 +1573,8 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       for (const f of files.slice(0, 2000)) {
         try {
           // T-08: never follow a link that leads off the local disks (a rescan reports it instead).
-          if (statSync(resolveLocalPath(join(p.path, f))).mtimeMs > p.lastScanAt) {
+          const st = statSync(resolveLocalPath(join(p.path, f)));
+          if (st.mtimeMs > p.lastScanAt || st.ctimeMs > p.lastScanAt) {
             dirty = true;
             break;
           }
@@ -1170,10 +1616,19 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
     return out;
   }
 
+  migrateReviews();
+
   const engine: EngineModule = {
+    orders: createOrders(db, bus, () => core.now()),
+
     overview(): Overview {
       const fl0 = feedList();
-      const projects = sql.projectsAll.all().map((r) => statusOf(projectFrom(r), fl0));
+      const deadline = performance.now() + STALE_LIST_BUDGET_MS;
+      const projects = sql.projectsAll.all().map((r) => {
+        const st = statusOf(projectFrom(r), fl0);
+        st.stale = listStale(st.project, deadline);
+        return st;
+      });
       const open = emptyPriorityCounts();
       let overdue = 0;
       for (const s of projects) {
@@ -1211,6 +1666,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
           blocked: s.blocked,
           blockReasons: s.blockReasons ?? [],
           lastScanStatus: s.lastScanStatus ?? null,
+          stale: s.stale ?? null,
         })),
         feeds: {
           total: enabled.length,
@@ -1230,9 +1686,14 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       };
     },
 
-    listProjects() {
+    listProjects(opts?: { stale?: boolean }) {
       const fl = feedList();
-      return sql.projectsAll.all().map((r) => statusOf(projectFrom(r), fl));
+      const list = sql.projectsAll.all().map((r) => statusOf(projectFrom(r), fl));
+      if (opts?.stale === true) {
+        const deadline = performance.now() + STALE_LIST_BUDGET_MS;
+        for (const st of list) st.stale = listStale(st.project, deadline);
+      }
+      return list;
     },
 
     getProject(idOrPath: string) {
@@ -1258,7 +1719,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       if (kind === "repo") {
         if (!v.path) throw new CzujkaError("project.path_required", 400, { field: "path" });
         const real = resolveDir(v.path);
-        const existing = sql.projectByPath.get(real);
+        const existing = rowByPath(real);
         if (existing) return applyUpdate(projectFrom(existing), { ...v, path: undefined, kind: undefined }, actor);
         return insertProject(v, "repo", real, actor);
       }
@@ -1281,10 +1742,14 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
         db.run("DELETE FROM notification WHERE project_id = ?", [p.id]);
         db.run("DELETE FROM project WHERE id = ?", [p.id]);
       });
+      componentsChanged(p.id);
       watchFiles.delete(p.id);
+      watchPrints.delete(p.id);
       watchDirs.delete(p.id);
       watchChecked.delete(p.id);
       scanWall.delete(p.id);
+      staleCache.delete(p.id);
+      scanReviewEnd.delete(p.id);
       logEvent(db, "admin", "project.deleted", { projectId: p.id, kind: p.kind }, { actor });
       changed(p.id, "deleted");
       bus.emit("findings.changed", { projectId: p.id });
@@ -1524,6 +1989,13 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       if (timers.length || unsubs.length) return;
       stopped = false;
       unsubs.push(
+        bus.on("db.restored", () => {
+          // public data went back as a whole: scores, statistics and every match follow
+          search.refreshEpss();
+          lookalike.markAll();
+          statsJob.invalidate();
+          scheduleRematch(true, []);
+        }),
         bus.on("feed.finished", (r) => {
           if (r.outcome === "error") {
             // U-24, S-17: a source that lost many records or whose cached archive was changed is an alarm, not a
@@ -1538,6 +2010,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
           }
           if (r.outcome !== "updated") return;
           if (r.feedId === "epss") search.refreshEpss();
+          lookalike.markFeed(r.feedId);
           statsJob.invalidate();
           let auto = true;
           try {
@@ -1546,7 +2019,8 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
             auto = true;
           }
           if (!auto) return;
-          const full = /^eol/i.test(r.feedId) || !Array.isArray(r.touchedAdvisories) || r.touchedAdvisories.length === 0;
+          // a cut list (more than 5000 touched ids) misses packages: re-match everything
+          const full = /^eol/i.test(r.feedId) || r.touchedTruncated === true || !Array.isArray(r.touchedAdvisories) || r.touchedAdvisories.length === 0;
           scheduleRematch(full, full ? [] : r.touchedAdvisories);
         }),
       );
@@ -1561,6 +2035,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
         }),
       );
       search.startBackground();
+      lookalike.startBackground();
       const w = setInterval(watchTick, 60_000);
       const h = setInterval(hourly, 3_600_000);
       w.unref?.();
@@ -1580,7 +2055,10 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
       pendingTimer = null;
       pending = null;
       stopped = true; // a background rematch stops at its next slice
+      scanAbort.abort();
+      scanAbort = new AbortController();
       search.stopBackground();
+      lookalike.stopBackground();
       statsJob.stop();
     },
   };
@@ -1588,7 +2066,7 @@ export function createEngine(core: Core, deps: EngineDeps): EngineModule {
   // test and wiring hooks (not part of the contract)
   Object.defineProperty(engine, "_internal", {
     enumerable: false,
-    value: { hourly, watchTick, expireStatuses, flushRematch, search },
+    value: { hourly, watchTick, expireStatuses, flushRematch, search, lookalike },
   });
   /** Runs a debounced rematch now (tests, shutdown). */
   function flushRematch() {

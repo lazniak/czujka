@@ -231,7 +231,13 @@ export function groupTodo(g, safe, t) {
 export function headlineGroups(ov, sum, now, t, lang) {
   if (!ov.projects.length) return { title: t("start.headline.noProjects"), tone: "unknown" };
   if (ov.light === "unknown") return { title: t("start.headline.notScanned"), tone: "unknown" };
-  if (!sum.todo) return { title: t("start.headline.ok"), tone: "ok" };
+  if (!sum.todo) {
+    // U-06: nothing to do in the stored results, but a repository changed after its scan (or was not checked in time)
+    const repos = ov.projects.filter((p) => p.kind === "repo" && p.lastScanAt);
+    if (repos.some((p) => p.stale === true)) return { title: t("start.headline.stale"), tone: "unknown" };
+    if (repos.some((p) => p.stale === null)) return { title: t("start.headline.unchecked"), tone: "unknown" };
+    return { title: t("start.headline.ok"), tone: "ok" };
+  }
   const todoText = t("start.things", { n: sum.todo });
   if (sum.urgent) return { title: t("start.headline.urgent", { todo: todoText, urgent: t("start.urgent", { n: sum.urgent, by: byPhrase(sum.urgentDue, now, t, lang) }) }), tone: "alert" };
   return { title: t("start.headline.todo", { todo: todoText }), tone: "warn" };

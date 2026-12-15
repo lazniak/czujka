@@ -6,7 +6,7 @@
 // after every connection error; an unverified server gets nothing and the client hears "daemon unavailable".
 
 import { createInterface } from "node:readline";
-import { BIND_HOST } from "../core/config.ts";
+import { BIND_HOST, VERSION } from "../core/config.ts";
 import type { Logger } from "../core/log.ts";
 import { CzujkaError } from "../core/types.ts";
 import { encodeHeaderValue } from "./http-binding.ts";
@@ -79,6 +79,8 @@ export async function runStdioBridge(opts: { url: string; token: string; log: Lo
       accept: "application/json, text/event-stream",
       authorization: `Bearer ${opts.token}`,
       "x-czujka-bridge": "1",
+      // the daemon tells the user when a client still runs an old binary (renamed czujka.exe.old-* by the installer)
+      "x-czujka-bridge-version": VERSION,
     };
     const single = isObj(msg) ? msg : null;
     const params = single && isObj(single.params) ? single.params : null;

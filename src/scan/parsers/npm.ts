@@ -2,8 +2,9 @@
 // deno.lock (v2-v5), package.json.
 
 import type { Component } from "../../core/types.ts";
-import { parseJson, parseJsonc } from "../formats/jsonc.ts";
+import { FormatError, parseJson, parseJsonc } from "../formats/jsonc.ts";
 import { parseYaml } from "../formats/yaml.ts";
+import { RegistryNotes } from "../registries.ts";
 import {
   ARCHIVE,
   comp,
@@ -63,11 +64,25 @@ function depNames(e: Record<string, unknown> | null, keys: string[]): Set<string
 
 // ---------------------------------------------------------------- package-lock.json / npm-shrinkwrap.json
 
+/**
+ * A "resolved" URL (package-lock.json) or tarball (pnpm-lock.yaml) for a custom_registry note (U-20): only a URL with
+ * a host; local paths ("file:", "../x") are the project's own folders, not a registry.
+ */
+function noteResolved(notes: RegistryNotes, option: string, ref: string | null): void {
+  const t = ref?.trim() ?? "";
+  if (/^[a-z][a-z0-9+.-]{1,30}:\/\/[^/]/i.test(t) && !/^file:/i.test(t)) notes.add(option, t);
+}
+
+/**
+ * package-lock.json and npm-shrinkwrap.json (v1 to v3). "resolved" URLs outside the npm and yarn registries give
+ * manifest.custom_registry (informational, U-20), like yarn.lock.
+ */
 export function parsePackageLock(content: string, rel: string): ParseOutput {
   const j = recordOf(parseJson(content));
   if (!j) throw new Error("not_an_object");
   const packages = recordOf(j.packages);
   const comps: Component[] = [];
+  const notes = new RegistryNotes(rel, "npm");
   if (packages && Object.keys(packages).length) {
     // v2 / v3: flat "packages" map keyed by install path
     const importers = new Map<string, Set<string>>();
@@ -86,12 +101,13 @@ export function parsePackageLock(content: string, rel: string): ParseOutput {
       const name = strOf(e.name) ?? keyName;
       const ver = strOf(e.version);
       if (!ver) continue;
+      noteResolved(notes, "resolved", strOf(e.resolved));
       const parent = key.slice(0, idx).replace(/\/$/, "");
       const direct = parent === "" ? declaredAnywhere.has(keyName) : (importers.get(parent)?.has(keyName) ?? false);
       const version = registryVersion(ver);
       comps.push(comp(ECO, name, rel, { version, spec: version ? null : ver, direct, dev: e.dev === true }));
     }
-    return out(comps);
+    return out(comps, notes.warnings);
   }
   // v1: nested "dependencies" tree; direct flags come from package.json
   const walk = (deps: Record<string, unknown> | null, depth: number) => {
@@ -101,6 +117,7 @@ export function parsePackageLock(content: string, rel: string): ParseOutput {
       if (!e) continue;
       const ver = strOf(e.version);
       if (ver && !e.bundled) {
+        noteResolved(notes, "resolved", strOf(e.resolved));
         const alias = npmAlias(ver);
         if (alias) comps.push(comp(ECO, alias.name, rel, { version: registryVersion(alias.range), spec: alias.range, dev: e.dev === true }));
         else {
@@ -112,7 +129,7 @@ export function parsePackageLock(content: string, rel: string): ParseOutput {
     }
   };
   walk(recordOf(j.dependencies), 0);
-  return out(comps);
+  return out(comps, notes.warnings);
 }
 
 // ---------------------------------------------------------------- pnpm-lock.yaml
@@ -196,8 +213,11 @@ export function parsePnpmLock(content: string, rel: string): ParseOutput {
     devReach = reach(directDev, next);
   }
   const comps: Component[] = [];
+  // a tarball URL is written for packages from a registry other than the default one (U-20, informational)
+  const notes = new RegistryNotes(rel, "npm");
   for (const [key, raw] of Object.entries(packages)) {
     const e = recordOf(raw);
+    noteResolved(notes, "tarball", strOf(recordOf(e?.resolution)?.tarball));
     let id = pnpmKey(key, major);
     // tarball and git keys carry name and version as fields
     const fname = strOf(e?.name);
@@ -218,7 +238,7 @@ export function parsePnpmLock(content: string, rel: string): ParseOutput {
     else dev = directDev.has(ident) && !directProd.has(ident);
     comps.push(comp(ECO, id.name, rel, { version, direct, dev }));
   }
-  return out(comps);
+  return out(comps, notes.warnings);
 }
 
 // ---------------------------------------------------------------- yarn.lock
@@ -238,8 +258,16 @@ function yarnDescriptorName(spec: string): string | null {
   return alias ? alias.name : spec.slice(0, at);
 }
 
+/**
+ * yarn.lock, classic (v1) or Berry. A file with neither the "yarn lockfile v1" header nor __metadata and no entries is
+ * not one yarn wrote: "yarn-lock:empty" (nothing but blanks) or an unrecognised lockfile, both manifest.parse_failed
+ * (U-29), never a silent pass. "resolved" URLs outside the npm and yarn registries give manifest.custom_registry
+ * (informational, U-20; Berry lockfiles name no registry, .yarnrc.yml does).
+ */
 export function parseYarnLock(content: string, rel: string): ParseOutput {
+  if (!content.trim()) throw new FormatError("yarn-lock", "empty");
   if (/^__metadata:/m.test(content)) return parseYarnBerry(content, rel);
+  const notes = new RegistryNotes(rel, "npm");
   const comps: Component[] = [];
   let names: string[] = [];
   let version: string | null = null;
@@ -265,10 +293,12 @@ export function parseYarnLock(content: string, rel: string): ParseOutput {
     }
     const m = /^ {2}version:?\s+(.+)$/.exec(line);
     if (m) version = unq(m[1]!);
+    const res = /^ {2}resolved:?\s+(.+)$/.exec(line);
+    if (res) notes.add("resolved", unq(res[1]!));
   }
   flush();
-  if (!comps.length && lines.some((l) => /^\S.*:\s*$/.test(l)) && !/yarn lockfile v1/.test(content)) throw new Error("unrecognised_yarn_lock");
-  return out(comps);
+  if (!comps.length && !/yarn lockfile v1/.test(content)) throw new Error("unrecognised_yarn_lock");
+  return out(comps, notes.warnings);
 }
 
 function parseYarnBerry(content: string, rel: string): ParseOutput {
@@ -551,7 +581,7 @@ function workspaceRefs(dir: string, list: unknown, un: Unresolved): ProjectRef[]
     if (typeof p !== "string" || !p.trim() || p.startsWith("!")) continue;
     const d = joinRel(dir, p.trim());
     if (d !== null) refs.push({ dir: d, files: ["package.json"] });
-    else un.outside++;
+    else un.outsideAt(dir, p.trim());
   }
   return refs;
 }

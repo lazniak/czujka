@@ -1,17 +1,25 @@
 services:
   sklep:
     build: .
-    privileged: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
-      - "3000:3000"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - "127.0.0.1:3000:3000"
   baza:
-    image: postgres:latest
+    image: postgres:17.12
     environment:
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
     ports:
-      - "0.0.0.0:5432:5432"
+      - "127.0.0.1:5432:5432"
   cache:
-    image: redis:5
-    network_mode: host
+    image: redis:8.2.12
+    ports:
+      - "127.0.0.1:6379:6379"
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt

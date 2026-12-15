@@ -9,7 +9,7 @@ import { normalizeName } from "../core/ecosystems.ts";
 import type { Component, ScanWarning } from "../core/types.ts";
 import { parseToml } from "./formats/toml.ts";
 import { parseYaml } from "./formats/yaml.ts";
-import { basename, dirname, recordOf } from "./parsers/common.ts";
+import { basename, dirname, joinRel, recordOf } from "./parsers/common.ts";
 import { findParser, lockSourcedGems, parsePep508, swiftUrlName } from "./parsers/index.ts";
 
 export type DependencyFileSupport = "parsed" | "unsupported" | "conditional";
@@ -155,35 +155,57 @@ export interface UnreadFile extends FolderFile {
  * what sits next to a conditional file), `parsed` the files a parser read, `read` reads a lockfile again for the
  * names it lists outside its packages (Gemfile.lock DEPENDENCIES of other platforms and git/path sources).
  */
-export function unreadWarnings(unread: readonly UnreadFile[], all: readonly FolderFile[], parsed: readonly ParsedFile[], read: (rel: string) => string | null = () => null): ScanWarning[] {
+export function unreadWarnings(
+  unread: readonly UnreadFile[],
+  all: readonly FolderFile[],
+  parsed: readonly ParsedFile[],
+  read: (rel: string) => string | null = () => null,
+  list: (relDir: string) => { files: string[] } | null = () => null,
+): ScanWarning[] {
   const parsedSet = new Map(parsed.map((p) => [p.rel, p]));
   const out: ScanWarning[] = [];
   for (const f of unread) {
     const row = f.row ?? unreadDependencyFile(f.rel);
     if (!row?.code) continue;
-    if (row.support === "conditional" && coveredIn(row, f, all, parsedSet, read)) continue;
-    out.push({ code: row.code, file: f.rel, detail: f.detail ?? row.name });
+    let opaque = 0;
+    if (row.support === "conditional") {
+      const c = coveredIn(row, f, all, parsedSet, read, list);
+      if (c.covered) continue;
+      opaque = c.opaque;
+    }
+    // U-13: a manifest whose list a text reader cannot follow says so (detail "opaque:<constructs>")
+    out.push({ code: row.code, file: f.rel, detail: opaque > 0 && !f.detail ? `opaque:${opaque}` : (f.detail ?? row.name) });
   }
   return out;
 }
 
-function coveredIn(row: DependencyFileInfo, f: UnreadFile, all: readonly FolderFile[], parsed: Map<string, ParsedFile>, read: (rel: string) => string | null): boolean {
+function coveredIn(
+  row: DependencyFileInfo,
+  f: UnreadFile,
+  all: readonly FolderFile[],
+  parsed: Map<string, ParsedFile>,
+  read: (rel: string) => string | null,
+  list: (relDir: string) => { files: string[] } | null,
+): { covered: boolean; opaque: number } {
   const dir = dirname(f.rel);
   const siblings = all.filter((s) => s.rel !== f.rel && dirname(s.rel) === dir);
   if (row.name === "bun.lockb") {
     // the text lockfile wins when it is at least as new as the binary one (bun writes both during the switch)
-    return siblings.some((s) => basename(s.rel).toLowerCase() === "bun.lock" && parsed.has(s.rel) && (s.mtimeMs ?? 0) >= (f.mtimeMs ?? Number.POSITIVE_INFINITY));
+    return { covered: siblings.some((s) => basename(s.rel).toLowerCase() === "bun.lock" && parsed.has(s.rel) && (s.mtimeMs ?? 0) >= (f.mtimeMs ?? Number.POSITIVE_INFINITY)), opaque: 0 };
   }
-  if (row.name === "setup.py" || row.name === "setup.cfg") return setupCovered(row, f, siblings, parsed, read);
-  const facts = manifestFacts(row, f.text ?? null);
+  if (row.name === "setup.py" || row.name === "setup.cfg") return { covered: setupCovered(row, f, siblings, parsed, read), opaque: 0 };
+  const facts = manifestFacts(row, f.text ?? null, { rel: f.rel, read, list });
+  // U-13: a construct the text reader cannot follow (eval_gemfile it cannot open, a gem name in a variable, a loop,
+  // a dependency list built in code, a URL in a variable) hides names no lockfile can be compared against
+  if (facts.opaque > 0) return { covered: false, opaque: facts.opaque };
   const want = new Set(row.coveredBy ?? []);
   for (const s of siblings) {
     const name = basename(s.rel).toLowerCase();
     const p = parsed.get(s.rel);
     if (!p || !want.has(name)) continue; // listed but not read: does not cover anything
-    if (covers(row, facts, p.comps, lockExtraNames(name, s.rel, read))) return true;
+    if (covers(row, facts, p.comps, lockExtraNames(name, s.rel, read))) return { covered: true, opaque: 0 };
   }
-  return false;
+  return { covered: false, opaque: 0 };
 }
 
 /**
@@ -207,6 +229,7 @@ function setupCovered(row: DependencyFileInfo, f: UnreadFile, siblings: readonly
   if (row.name === "setup.py") {
     if (isSetupStub(text) && (names.has("pyproject.toml") || names.has("setup.cfg"))) return true;
     const code = withoutLines(text, /^\s*#/);
+    if (setupDeclaresNothing(code)) return true;
     if (/\bsetup_requires\b/.test(code)) return false;
     declared = setupPyNames(code);
   } else {
@@ -215,7 +238,7 @@ function setupCovered(row: DependencyFileInfo, f: UnreadFile, siblings: readonly
     if (cfg.setupRequires) return false;
     declared = cfg.names;
   }
-  const facts: ManifestFacts = { declares: true, names: declared };
+  const facts: ManifestFacts = { declares: true, names: declared, opaque: 0 };
   for (const s of siblings) {
     const name = basename(s.rel).toLowerCase();
     const p = parsed.get(s.rel);
@@ -227,6 +250,31 @@ function setupCovered(row: DependencyFileInfo, f: UnreadFile, siblings: readonly
     if (name === "pyproject.toml" && staticProjectDeps(read(s.rel))) return true;
   }
   return false;
+}
+
+/**
+ * A setup.py whose text cannot add a package to an install (round 6, measured on real repositories: 16 of 22
+ * warnings were these). Nothing in it runs code built from strings (exec, eval, compile, __import__, importlib), and
+ * either:
+ * - it is a helper script that only happens to be called setup.py: no setuptools, distutils, scikit-build or pbr,
+ *   and every pip call in it installs from a requirements file ("install", "-r" on the same line; that file is read on
+ *   its own); or
+ * - it calls setup() with no dependency keyword anywhere in the file (install_requires, setup_requires,
+ *   extras_require, tests_require, requires, dependency_links) and no ** unpacking that could carry one (a C or CUDA
+ *   extension build, for example).
+ */
+function setupDeclaresNothing(code: string): boolean {
+  // the builtins, not a method of that name (self.compiler.compile(...) in an extension build)
+  if (/(^|[^\w.])(exec|eval|compile|__import__)\s*\(|\bimportlib\b/m.test(code)) return false;
+  if (/\b(install_requires|setup_requires|extras_require|tests_require|requires|dependency_links)\b/.test(code)) return false;
+  // pip run from the script itself installs what it names; only "install -r <file>" leaves the list in that file
+  for (const line of code.split("\n")) {
+    const runsPip = /["']install["']/.test(line) || /\b(system|run|call|check_call|check_output|Popen)\s*\(.*\bpip3?(\.exe)?\s+install\b/.test(line);
+    if (runsPip && !/(^|[\s"'])(-r|--requirement)\b/.test(line)) return false;
+  }
+  // a helper script without a packaging library: a setup() in it is its own function
+  if (!/\b(setuptools|distutils|skbuild|pbr)\b/.test(code)) return true;
+  return !/\*\*/.test(code);
 }
 
 /** setup.py that only calls setup() without arguments (the shim next to a pyproject.toml or setup.cfg). */
@@ -331,69 +379,240 @@ interface ManifestFacts {
   declares: boolean;
   /** Dependency names a simple text reader finds; every one must be in the covering file. */
   names: string[];
+  /**
+   * Constructs that hide names from a text reader (U-13): no lockfile covers the manifest then, because nothing proves
+   * it lists what they add.
+   */
+  opaque: number;
+}
+
+/** What else the reader of a manifest may open: other files of the project (within the root, no links). */
+interface FactsContext {
+  rel: string;
+  read: (rel: string) => string | null;
+  list: (relDir: string) => { files: string[] } | null;
 }
 
 const quoted = (s: string) => [...s.matchAll(/(["'])([^"'\r\n]+)\1/g)].map((m) => m[2]!);
 const withoutLines = (text: string, comment: RegExp) => text.split(/\r?\n/).filter((l) => !comment.test(l)).join("\n");
 
-/** What a manifest declares, read as text (T-03). Nothing is executed or evaluated. */
-function manifestFacts(row: DependencyFileInfo, text: string | null): ManifestFacts {
-  if (text === null) return { declares: true, names: [] };
-  const pep = (list: string[]) => list.map((s) => parsePep508(s.trim())?.name).filter((n): n is string => !!n);
+/** What a manifest declares, read as text (T-03, U-13). Nothing is executed or evaluated. */
+function manifestFacts(row: DependencyFileInfo, text: string | null, ctx: FactsContext): ManifestFacts {
+  if (text === null) return { declares: true, names: [], opaque: 0 };
   switch (row.name) {
     case "gemfile":
-    case "gems.rb": {
-      // gems for other platforms (platforms: option or block) have no spec in the lock: not compared
-      const names: string[] = [];
-      const blocks: boolean[] = [];
-      for (const line of withoutLines(text, /^\s*#/).split("\n")) {
-        const g = /^\s*gem\s*\(?\s*["']([^"']+)["'](.*)$/.exec(line);
-        if (g && !blocks.includes(true) && !/\bplatforms?\s*:|:platforms?\s*=>|\binstall_if\b/.test(g[2]!)) names.push(g[1]!);
-        if (/\bdo\s*(\|[^|]*\|)?\s*$/.test(line)) blocks.push(/^\s*(platforms?|install_if)\b/.test(line));
-        else if (/^\s*(if|unless|case|begin|def|while|until|class|module)\b/.test(line)) blocks.push(false);
-        else if (/^\s*end\b/.test(line)) blocks.pop();
-      }
-      return { declares: /^\s*(gem|gemspec)\b/m.test(text), names };
-    }
+    case "gems.rb":
+      return gemfileFacts(text, ctx.rel, ctx, 0);
     case "podfile": {
       const names = [...withoutLines(text, /^\s*#/).matchAll(/^\s*pod\s+["']([^"']+)["']/gm)].map((m) => m[1]!.split("/")[0]!);
-      return { declares: names.length > 0, names };
+      return { declares: names.length > 0, names, opaque: 0 };
     }
-    case "mix.exs": {
-      const code = text.replace(/#.*$/gm, "");
-      // {:name, "~> 1.0"}, {:name, git: ...}, {:name, github: ...}; path: and in_umbrella: deps are local
-      const names = [...code.matchAll(/\{\s*:([a-z_][a-z0-9_]*)\s*,\s*(?:"|git:|github:|hex:)/g)].map((m) => m[1]!);
-      return { declares: names.length > 0, names };
-    }
+    case "mix.exs":
+      return mixFacts(text);
     case "pubspec.yaml": {
       let doc: Record<string, unknown> | null = null;
       try {
         doc = recordOf(parseYaml(text));
       } catch {
-        return { declares: true, names: [] };
+        return { declares: true, names: [], opaque: 0 };
       }
       const names: string[] = [];
-      for (const key of ["dependencies", "dev_dependencies"]) {
+      // dependency_overrides (U-13): pub installs the override, pubspec.lock lists it like any other package
+      for (const key of ["dependencies", "dev_dependencies", "dependency_overrides"]) {
         for (const [n, v] of Object.entries(recordOf(doc?.[key]) ?? {})) {
           const r = recordOf(v);
           if (r && ("sdk" in r || "path" in r)) continue; // the SDK and local packages are not in the package list
           names.push(n);
         }
       }
-      return { declares: names.length > 0, names };
+      return { declares: names.length > 0, names, opaque: 0 };
     }
-    case "package.swift": {
-      const names: string[] = [];
-      let registry = false;
-      for (const m of text.matchAll(/\.package\s*\(([^)]*)\)/g)) {
-        const url = /url\s*:\s*"([^"]+)"/.exec(m[1]!);
-        const n = url ? swiftUrlName(url[1]!) : null;
-        if (n) names.push(n);
-        else if (/\bid\s*:/.test(m[1]!)) registry = true;
-      }
-      return { declares: names.length > 0 || registry, names };
-    }
+    case "package.swift":
+      return swiftFacts(text);
     default:
-      return { declares: true, names: [] };
+      return { declares: true, names: [], opaque: 0 };
   }
+}
+
+/** Most nested eval_gemfile files followed. */
+const MAX_EVAL_GEMFILE_DEPTH = 3;
+
+/**
+ * Gemfile and gems.rb (T-03, U-13). Literal `gem "name"` lines give names (gems for other platforms, by option or
+ * block, have no spec in the lock and are not compared). Opaque: a gem whose name is not a literal string (a
+ * variable, a loop, interpolation, a splat), eval_gemfile of a file the reader cannot open (not a literal path, not in
+ * the project, deeper than MAX_EVAL_GEMFILE_DEPTH), instance_eval, eval or send. `gemspec` is followed: the one
+ * *.gemspec file it names (path:, name:) is read for add_dependency, add_runtime_dependency and
+ * add_development_dependency names; a gemspec the reader cannot find, more than one candidate or a dependency name
+ * that is not a literal is opaque.
+ */
+function gemfileFacts(text: string, rel: string, ctx: FactsContext, depth: number): ManifestFacts {
+  const names: string[] = [];
+  let opaque = 0;
+  let declares = false;
+  const blocks: boolean[] = [];
+  const dir = dirname(rel);
+  for (const line of withoutLines(text, /^\s*#/).split("\n")) {
+    // a gem call at the start of a statement, also inside a one-line block ({ |g| gem g }, "do gem x end", "; gem x")
+    const g = /(?:^|[;{|]|\bdo\b|\bthen\b)\s*gem\b(?!\s*[=.:,)\]])\s*\(?\s*(.*)$/.exec(line);
+    if (g) {
+      declares = true;
+      const lit = /^(["'])([^"'\r\n]+)\1(.*)$/.exec(g[1]!);
+      if (!lit || lit[2]!.includes("#{")) opaque++;
+      else if (!blocks.includes(true) && !/\bplatforms?\s*:|:platforms?\s*=>|\binstall_if\b/.test(lit[3]!)) names.push(lit[2]!);
+    }
+    const ev = /^\s*eval_gemfile\b\s*\(?\s*(.*)$/.exec(line);
+    if (ev) {
+      declares = true;
+      const lit = /^(["'])([^"'#\r\n]+)\1/.exec(ev[1]!);
+      const target = lit ? joinRel(dir, lit[2]!) : null;
+      const sub = target !== null && depth < MAX_EVAL_GEMFILE_DEPTH ? ctx.read(target) : null;
+      if (sub === null) opaque++;
+      else {
+        const f = gemfileFacts(sub, target!, ctx, depth + 1);
+        names.push(...f.names);
+        opaque += f.opaque;
+      }
+    }
+    const spec = /^\s*gemspec\b(.*)$/.exec(line);
+    if (spec) {
+      declares = true;
+      const f = gemspecFacts(spec[1]!, dir, ctx);
+      names.push(...f.names);
+      opaque += f.opaque;
+    }
+    if (/\b(instance_eval|class_eval|module_eval|eval)\b\s*[(\s]|\b(public_)?send\s*\(?\s*:gem\b/.test(line)) opaque++;
+    if (/\bdo\s*(\|[^|]*\|)?\s*$/.test(line)) blocks.push(/^\s*(platforms?|install_if)\b/.test(line));
+    else if (/^\s*(if|unless|case|begin|def|while|until|class|module)\b/.test(line)) blocks.push(false);
+    else if (/^\s*end\b/.test(line)) blocks.pop();
+  }
+  return { declares, names, opaque };
+}
+
+/** Dependency names of the gemspec a Gemfile `gemspec` line (its arguments in `args`) points to. */
+function gemspecFacts(args: string, dir: string, ctx: FactsContext): { names: string[]; opaque: number } {
+  const path = /\bpath\s*(?::|=>)\s*(["'])([^"'#\r\n]+)\1/.exec(args);
+  const named = /\bname\s*(?::|=>)\s*(["'])([^"'#\r\n]+)\1/.exec(args);
+  // any argument that is not a literal path:, name:, development_group: or glob: is code the reader does not run
+  if (/\b(path|name)\s*(?::|=>)\s*[^"'\s]/.test(args)) return { names: [], opaque: 1 };
+  const folder = path ? joinRel(dir, path[2]!) : dir;
+  if (folder === null) return { names: [], opaque: 1 };
+  const files = (ctx.list(folder)?.files ?? []).filter((f) => f.toLowerCase().endsWith(".gemspec"));
+  const pick = named ? files.filter((f) => f.toLowerCase() === `${named[2]!.toLowerCase()}.gemspec`) : files;
+  if (pick.length !== 1) return { names: [], opaque: 1 };
+  const text = ctx.read(folder ? `${folder}/${pick[0]}` : pick[0]!);
+  if (text === null) return { names: [], opaque: 1 };
+  const names: string[] = [];
+  let opaque = 0;
+  for (const m of withoutLines(text, /^\s*#/).matchAll(/\.add_(?:runtime_|development_)?dependency\b\s*\(?\s*([^\s,)]+)/g)) {
+    const lit = /^(["'])([^"'\r\n]+)\1$/.exec(m[1]!);
+    if (!lit || lit[2]!.includes("#{")) opaque++;
+    else names.push(lit[2]!);
+  }
+  return { names, opaque };
+}
+
+/** Index after the bracket that closes the one at `open` (strings skipped), or -1 when it does not close. */
+function closeOf(code: string, open: number): number {
+  const pairs: Record<string, string> = { "[": "]", "{": "}", "(": ")" };
+  const stack: string[] = [];
+  for (let i = open; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === '"') {
+      for (i++; i < code.length && code[i] !== '"'; i++) if (code[i] === "\\") i++;
+    } else if (pairs[c]) stack.push(pairs[c]!);
+    else if (c === "]" || c === "}" || c === ")") {
+      if (stack.pop() !== c) return -1;
+      if (!stack.length) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/** Top-level items of a bracketed list (the text between `[` and `]`), split at commas outside brackets and strings. */
+function listItems(inner: string): string[] {
+  const items: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i]!;
+    if (c === '"') {
+      for (i++; i < inner.length && inner[i] !== '"'; i++) if (inner[i] === "\\") i++;
+    } else if (c === "[" || c === "{" || c === "(") depth++;
+    else if (c === "]" || c === "}" || c === ")") depth--;
+    else if (c === "," && depth === 0) {
+      items.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  items.push(inner.slice(start));
+  return items.map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * mix.exs (T-03, U-13). The list `deps:` points to (deps: [...] or deps: name() with `defp name do [...] end`) is read
+ * item by item: {:name, "~> 1.0"}, {:name, @version}, {:name, git: ...} give a name, {:name, path: ...} and
+ * {:name, in_umbrella: true} are local. Opaque: an item that is not a {:atom, ...} tuple (a variable, a call, a
+ * comprehension), code around the list (++, if), a deps: value or function the reader cannot find.
+ */
+function mixFacts(text: string): ManifestFacts {
+  const code = text.replace(/(^|[^"#{\\])#(?!\{).*$/gm, "$1");
+  const key = /\bdeps:\s*/.exec(code);
+  let at = key ? key.index + key[0].length : -1;
+  if (!key || code[at] !== "[") {
+    // deps: name() names the function; without a deps: key the conventional deps function, if there is one
+    const fn = key ? /^([a-z_][a-z0-9_?!]*)\s*(?:\(\s*\))?/.exec(code.slice(at)) : ["deps", "deps"];
+    const def = fn ? new RegExp(`\\bdefp?\\s+${fn[1]}\\s*(?:\\(\\s*\\))?\\s*(?:,\\s*do:\\s*|do\\b\\s*)`).exec(code) : null;
+    if (!key && !def) {
+      // no deps at all, or written in a way this reader does not know: the literal tuples it can see
+      const names = [...code.matchAll(/\{\s*:([a-z_][a-z0-9_]*)\s*,\s*(?:"|git:|github:|hex:|@[a-z_])/g)].map((m) => m[1]!);
+      return { declares: names.length > 0, names, opaque: 0 };
+    }
+    if (!def) return { declares: true, names: [], opaque: 1 };
+    at = def.index + def[0].length;
+    if (code[at] !== "[") return { declares: true, names: [], opaque: 1 };
+    const end = closeOf(code, at);
+    // the function's body is the list alone: "end" (or the next definition for the one-line form) follows it
+    if (end < 0 || (/do\b\s*$/.test(def[0]) && !/^\s*end\b/.test(code.slice(end)))) return { declares: true, names: [], opaque: 1 };
+  }
+  const end = closeOf(code, at);
+  if (end < 0) return { declares: true, names: [], opaque: 1 };
+  const names: string[] = [];
+  let opaque = 0;
+  for (const item of listItems(code.slice(at + 1, end - 1))) {
+    const t = /^\{\s*:([a-z_][a-z0-9_]*)\s*(?:,([\s\S]*))?\}$/.exec(item);
+    if (!t) {
+      opaque++;
+      continue;
+    }
+    if (/\b(path|in_umbrella):/.test(t[2] ?? "")) continue;
+    names.push(t[1]!);
+  }
+  return { declares: names.length > 0 || opaque > 0, names, opaque };
+}
+
+/**
+ * Package.swift (T-03, U-13). Every .package(...) call: url: "<literal>" gives the name (owner/repo), path: is local,
+ * id: is a registry package (declares, compared by the lockfile's own list). Opaque: a URL that is not a plain string
+ * literal (a variable, interpolation, concatenation), a URL no name can be read from, or a call with none of these.
+ */
+function swiftFacts(text: string): ManifestFacts {
+  const code = text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"])\/\/.*$/gm, "$1");
+  const names: string[] = [];
+  let registry = false;
+  let opaque = 0;
+  for (const m of code.matchAll(/\.package\s*\(/g)) {
+    const open = m.index! + m[0].length - 1;
+    const close = closeOf(code, open);
+    const args = close < 0 ? code.slice(open + 1, open + 2001) : code.slice(open + 1, close - 1);
+    if (/\bpath\s*:/.test(args)) continue;
+    if (/\burl\s*:/.test(args)) {
+      const url = /\burl\s*:\s*"([^"\\]*)"\s*(?:[,)]|$)/.exec(args);
+      const n = url ? swiftUrlName(url[1]!) : null;
+      if (n) names.push(n);
+      else opaque++;
+    } else if (/\bid\s*:/.test(args)) registry = true;
+    else opaque++;
+  }
+  return { declares: names.length > 0 || registry || opaque > 0, names, opaque };
 }

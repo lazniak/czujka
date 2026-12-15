@@ -1,0 +1,8 @@
+# Czujka: how to report a security problem (RFC 9116).
+# Czujka runs on the user's own computer and has no website, so this file lives in the repository.
+# Renew Expires before it passes (at the latest at every release); see docs/BEZPIECZENSTWO.md section 4.
+
+Contact: mailto:biuro@hexart.pl
+Expires: 2027-12-10T00:00:00.000Z
+Preferred-Languages: pl, en
+Policy: https://github.com/lazniak/czujka/blob/main/SECURITY.md

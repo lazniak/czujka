@@ -41,10 +41,13 @@ test("seed: every known feed has a row; defaults on, optional ones off", () => {
   expect(list.find((f) => f.id === "osv:GitHub Actions")!.url).toBe(`${OSV_BASE}/GitHub%20Actions/all.zip`);
   expect(list.find((f) => f.id === "osv:Debian")!.status).toBe("disabled");
   expect(list.find((f) => f.id === "euvd")!.enabled).toBe(false);
-  // Sources expose licences and hosts; nvd/cve have no hosts in 0.1.
+  // Sources expose licences and hosts; the optional NVD and CVE List feeds have their own hosts and stay off.
   const src = feeds.sources();
   expect(src.find((s) => s.id === "osv")!.hosts).toEqual(["osv-vulnerabilities.storage.googleapis.com"]);
   expect(src.find((s) => s.id === "nvd")!.requiredNotice).toBe("This product uses data from the NVD API but is not endorsed or certified by the NVD.");
+  expect(src.find((s) => s.id === "nvd")!.hosts).toEqual(["nvd.nist.gov"]);
+  expect(list.find((f) => f.id === "nvd")!.enabled).toBe(false);
+  expect(list.find((f) => f.id === "cvelist")!.enabled).toBe(false);
   expect(src.find((s) => s.id === "osv-ghsa")!.licenceName).toBe("CC-BY 4.0");
 });
 
@@ -140,11 +143,21 @@ test("OSV import keeps the search helpers (migration 2) in step: FTS rowid, ecos
   expect(n("SELECT count(*) n FROM adv_cve")).toBe(0);
 });
 
-test("OSV: invalid records are skipped and counted; path names in the archive are ignored", async () => {
+test("OSV: a name leading out of the archive refuses the whole archive (V-19)", async () => {
+  const zip = buildZip([
+    { name: "GHSA-good-good-good.json", data: JSON.stringify(rec("GHSA-good-good-good")) },
+    { name: "../escape.json", data: JSON.stringify(rec("GHSA-esc1-esc1-esc1")) },
+  ]);
+  net.set(`${OSV_BASE}/npm/all.zip`, { body: zip });
+  const r = await feeds.update("osv:npm");
+  expect([r.outcome, r.errorCode]).toEqual(["error", "zip.bad_name"]);
+  expect(n("SELECT count(*) n FROM advisory WHERE id IN ('GHSA-good-good-good','GHSA-esc1-esc1-esc1')")).toBe(0);
+});
+
+test("OSV: invalid records are skipped and counted; names with a folder in the archive are ignored", async () => {
   const zip = buildZip([
     { name: "GHSA-good-good-good.json", data: JSON.stringify(rec("GHSA-good-good-good")) },
     { name: "GHSA-bad1-bad1-bad1.json", data: "{not json" },
-    { name: "../escape.json", data: JSON.stringify(rec("GHSA-esc1-esc1-esc1")) },
     { name: "sub/x.json", data: JSON.stringify(rec("GHSA-sub1-sub1-sub1")) },
     { name: "GHSA-good-good-goo2.json", data: JSON.stringify(rec("GHSA-good-good-goo2")) },
     { name: "GHSA-good-good-goo3.json", data: JSON.stringify(rec("GHSA-good-good-goo3")) },

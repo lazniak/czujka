@@ -194,6 +194,20 @@ describe("feeds, audit, self-check, settings, agents", () => {
     expect((await call("GET", "/sources")).json).toEqual({ items: [] });
   });
 
+  test("db snapshots and rollback (explicit confirmation, actor recorded)", async () => {
+    const s = await call("GET", "/db/snapshots");
+    expect(s.json).toMatchObject({ keep: 2, maxAgeDays: 30, bytes: 2048 });
+    expect(s.json.items[0]).toMatchObject({ feeds: ["kev"], applicable: true });
+    expect((await call("POST", "/db/rollback", {})).status).toBe(400);
+    expect((await call("POST", "/db/rollback", { confirm: "yes" })).status).toBe(400);
+    expect((await call("POST", "/db/rollback", { confirm: true, extra: 1 })).status).toBe(400);
+    expect(r.fx.calls).not.toContain("feeds.rollback:cli");
+    const res = await call("POST", "/db/rollback", { confirm: true });
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ snapshotId: "1765400000000-0a1b2c3d", feeds: ["kev"], restoredRows: 3 });
+    expect(r.fx.calls).toContain("feeds.rollback:cli");
+  });
+
   test("events, notifications, self-check", async () => {
     const e = await call("GET", "/events?kind=admin&limit=10");
     expect(Array.isArray(e.json.items)).toBe(true);
@@ -314,6 +328,18 @@ describe("SSE stream", () => {
     expect(over.status).toBe(200);
     await readUntil(over.body!.getReader(), ": connected");
     for (const c of ctrls) c.abort();
+  });
+
+  test("scan.progress is forwarded as an SSE event with its whole payload (hub in isolation)", async () => {
+    const bus = new Bus();
+    const hub = new SseHub(bus, 60_000);
+    const ctrl = new AbortController();
+    const reader = hub.open(new Request("http://127.0.0.1/api/v1/stream", { signal: ctrl.signal })).body!.getReader();
+    await readUntil(reader, ": connected");
+    bus.emit("scan.progress", { projectId: "prj_demo00000001", phase: "files", done: 12, total: 40, percent: 24 });
+    const got = await readUntil(reader, "percent");
+    expect(got).toContain('event: scan.progress\ndata: {"projectId":"prj_demo00000001","phase":"files","done":12,"total":40,"percent":24}\n\n');
+    ctrl.abort();
   });
 
   test("ping comment and cleanup (hub in isolation)", async () => {

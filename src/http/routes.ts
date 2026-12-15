@@ -5,10 +5,12 @@ import { DEFAULT_SETTINGS, LIMITS, VERSION, type Settings } from "../core/config
 import type { AdvisorySearch, FindingQuery, McpModule, Modules } from "../core/contracts.ts";
 import { logEvent, parseJson, setSetting } from "../core/db.ts";
 import { resolveEcosystem } from "../core/ecosystems.ts";
-import { CzujkaError, type EventKind, type EolRow, type FindingKind, type FindingStatus, type KevRow, type PackageQuery, type Priority, type Severity } from "../core/types.ts";
+import { CzujkaError, FINDING_FIX_REASONS, type EventKind, type EolRow, type FindingKind, type FindingStatus, type KevRow, type PackageQuery, type Priority, type Severity } from "../core/types.ts";
 import { listDirs } from "./fsdirs.ts";
 import { empty, json } from "./respond.ts";
 import type { CacheDirCheck } from "../platform/harden.ts";
+import { ORDER_STATUSES } from "../engine/orders.ts";
+import { composeGate, compositeSummary, gateView, scanComposite } from "../engine/composite.ts";
 import {
   checkUntil,
   invalid,
@@ -206,9 +208,14 @@ export function buildRoutes(d: RouteDeps): Route[] {
 
   // ---- overview and projects
   add("GET", "/api/v1/overview", "user", () => m.engine.overview());
-  add("GET", "/api/v1/projects", "user", () => ({ items: m.engine.listProjects() }));
+  // stale per project within a time budget (null = not checked this time): the panel never shows green for it
+  add("GET", "/api/v1/projects", "user", () => ({ items: m.engine.listProjects({ stale: true }) }));
   add("POST", "/api/v1/projects", "user", (c) => json(m.engine.registerProject(validateProjectInput(c.body, now(), false), c.actor), 201));
-  add("GET", "/api/v1/projects/:id", "user", (c) => m.engine.getProject(idParam(c, "id")));
+  // gate: the composite gate (T-01, U-01) as the agent's project_status gives it, with the projects around and inside
+  add("GET", "/api/v1/projects/:id", "user", (c) => {
+    const st = m.engine.getProject(idParam(c, "id"));
+    return { ...st, gate: gateView(composeGate(m.engine, st, { forced: st.stale === true ? ["project.stale"] : [] })) };
+  });
   add("PATCH", "/api/v1/projects/:id", "user", (c) => m.engine.updateProject(idParam(c, "id"), validateProjectInput(c.body, now(), true), c.actor));
   add("DELETE", "/api/v1/projects/:id", "user", (c) => {
     m.engine.deleteProject(idParam(c, "id"), c.actor);
@@ -218,12 +225,15 @@ export function buildRoutes(d: RouteDeps): Route[] {
     "POST",
     "/api/v1/projects/:id/scan",
     "user",
-    (c) => {
+    async (c) => {
       // U-23: confirmVanished accepts that files with findings are gone. The engine refuses it for agent actors.
       const o = c.body === undefined || c.body === null ? {} : reqObject(c.body);
       onlyKeys(o, ["confirmVanished"]);
       const confirmVanished = optBool(o, "confirmVanished") ?? false;
-      return m.engine.scanProject(idParam(c, "id"), c.actor, confirmVanished ? { confirmVanished: true } : undefined);
+      // T-01, U-01: the projects around and inside are scanned again too and their gates close this one, exactly
+      // as MCP scan_project and czujka scan answer (engine/composite.ts)
+      const done = await scanComposite(m, idParam(c, "id"), c.actor, confirmVanished ? { confirmVanished: true } : {});
+      return compositeSummary(done);
     },
     true,
   );
@@ -257,12 +267,13 @@ export function buildRoutes(d: RouteDeps): Route[] {
       status: qList(c.url, "status", FINDING_STATUSES),
       priority: qList(c.url, "priority", PRIORITIES),
       kind: qList(c.url, "kind", FINDING_KINDS),
+      fixReason: qList(c.url, "fixReason", FINDING_FIX_REASONS),
       q: qStr(c.url, "q", 200),
       overdue: qBool(c.url, "overdue"),
       sort: qEnum(c.url, "sort", ["priority", "due", "firstSeen", "severity"] as const),
       ...paging(c.url),
     };
-    return m.engine.listFindings(q);
+    return withOrders(m.engine.listFindings(q));
   });
   add("GET", "/api/v1/findings/:id", "user", (c) => m.engine.getFinding(intParam(c, "id")));
   add("PATCH", "/api/v1/findings/:id", "user", (c) => {
@@ -279,6 +290,33 @@ export function buildRoutes(d: RouteDeps): Route[] {
     } else if (o.until !== undefined) until = checkUntil(o.until, now());
     return m.engine.setFindingStatus(intParam(c, "id"), status, { reason, until }, c.actor);
   });
+
+  // ---- work orders ("Zleć wdrożenie"): a person creates and cancels them; agents read them (hook, MCP)
+  const orders = () => {
+    if (!m.engine.orders) throw new CzujkaError("order.unavailable", 501);
+    return m.engine.orders;
+  };
+  const withOrders = <P extends { items: Array<{ id: number }> }>(page: P): P => {
+    const o = m.engine.orders;
+    if (!o) return page;
+    const map = o.activeByFinding(page.items.map((f) => f.id));
+    return { ...page, items: page.items.map((f) => (map.has(f.id) ? { ...f, order: map.get(f.id) } : f)) };
+  };
+  add("GET", "/api/v1/orders", "user", (c) => {
+    const project = qStr(c.url, "project", 200);
+    const path = qStr(c.url, "path", 4096);
+    const status = qList(c.url, "status", ORDER_STATUSES);
+    const limit = qNum(c.url, "limit", 1, 500);
+    return { items: orders().list({ projectId: project, path, status, limit }) };
+  });
+  add("GET", "/api/v1/orders/:id", "user", (c) => orders().get(intParam(c, "id")));
+  add("POST", "/api/v1/orders", "user", (c) => {
+    const o = reqObject(c.body);
+    onlyKeys(o, ["findingIds", "targetVersion", "note"]);
+    if (!Array.isArray(o.findingIds) || !o.findingIds.length || o.findingIds.length > 200 || !o.findingIds.every((x) => Number.isInteger(x) && (x as number) > 0)) throw invalid("findingIds", "int_list_1_200");
+    return json(orders().create({ findingIds: o.findingIds as number[], targetVersion: optString(o, "targetVersion", 200), note: optString(o, "note", 2000) }, c.actor), 201);
+  });
+  add("POST", "/api/v1/orders/:id/cancel", "user", (c) => orders().cancel(intParam(c, "id"), c.actor));
 
   // ---- public data
   add("GET", "/api/v1/advisories", "user", (c) => {
@@ -452,6 +490,22 @@ export function buildRoutes(d: RouteDeps): Route[] {
     onlyKeys(o, ["all"]);
     return m.feeds.cleanCache({ all: optBool(o, "all") ?? false });
   });
+  // Undo snapshots of the public data (feeds/snapshot.ts). Going back is a person's decision, made in a panel
+  // session or with the CLI token after an explicit confirmation: there is no MCP tool for it.
+  add("GET", "/api/v1/db/snapshots", "user", () => m.feeds.snapshots());
+  add(
+    "POST",
+    "/api/v1/db/rollback",
+    "user",
+    async (c) => {
+      const o = reqObject(c.body);
+      onlyKeys(o, ["confirm"]);
+      if (optBool(o, "confirm") !== true) throw invalid("confirm", "required");
+      logEvent(db, "admin", "db.rollback_requested", {}, { actor: c.actor });
+      return await m.feeds.rollback({ actor: c.actor });
+    },
+    true,
+  );
   add("GET", "/api/v1/sources", "user", () => ({ items: m.feeds.sources() }));
   add("GET", "/api/v1/events", "user", (c) => ({ items: m.engine.listEvents({ kind: qEnum(c.url, "kind", EVENT_KINDS), limit: qInt(c.url, "limit", 1, LIMITS.maxPageSize) ?? 100, beforeId: qInt(c.url, "beforeId", 1, Number.MAX_SAFE_INTEGER) }) }));
   add("GET", "/api/v1/notifications", "user", (c) => ({ items: m.engine.listNotifications({ unread: qBool(c.url, "unread"), limit: qInt(c.url, "limit", 1, LIMITS.maxPageSize) ?? 50 }) }));
@@ -488,6 +542,8 @@ export function buildRoutes(d: RouteDeps): Route[] {
         throw new CzujkaError("settings.cache_dir_refused", 400, { field: "cache.dir", reason: r.reason });
       }
       (patch as Record<string, unknown>)["cache.dir"] = r.real;
+      // U-11: files Czujka did not put there are never used, but the person should know they are there
+      if (r.foreign?.length) logEvent(db, "security", "daemon.cache_foreign", { paths: r.foreign.slice(0, 20), count: r.foreignCount ?? r.foreign.length, source: "settings" }, { actor: c.actor, level: "warn" });
     }
     for (const k of keys) setSetting(db, k, (patch as Record<string, unknown>)[k]);
     if (keys.length) logEvent(db, "admin", "settings.changed", { keys }, { actor: c.actor, level: keys.includes("mcp.requireToken") ? "warn" : "info" });

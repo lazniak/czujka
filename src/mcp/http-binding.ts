@@ -52,6 +52,12 @@ export function encodeHeaderValue(v: string): string {
   return plain ? v : `=?base64?${Buffer.from(v, "utf8").toString("base64")}?=`;
 }
 
+/** Version the stdio bridge reports (x-czujka-bridge-version): a short version token, else null (unknown). */
+export function bridgeVersionOf(headers: Headers): string | null {
+  const v = headers.get("x-czujka-bridge-version");
+  return v !== null && /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/.test(v) ? v : null;
+}
+
 const NAMED_METHODS: Record<string, "name" | "uri"> = { "tools/call": "name", "prompts/get": "name", "resources/read": "uri" };
 
 function isNotificationOrResponse(body: Json): boolean {
@@ -62,13 +68,14 @@ function isNotificationOrResponse(body: Json): boolean {
  * Handles one parsed POST /mcp body. headers: the request headers (Host/Origin/auth already checked).
  * transport and client come from the caller (the stdio bridge marks its requests).
  */
-export async function handleMcpPost(mcp: McpModule, body: unknown, headers: Headers, base: { client: string | null; transport: "http" | "stdio"; principal?: string; remote?: string }): Promise<McpHttpOutcome> {
+export async function handleMcpPost(mcp: McpModule, body: unknown, headers: Headers, base: { client: string | null; transport: "http" | "stdio"; principal?: string; remote?: string; bridgeVersion?: string | null }): Promise<McpHttpOutcome> {
   const hv = headers.get("mcp-protocol-version");
   const single = isObj(body) ? body : null;
   const params = single && isObj(single.params) ? single.params : null;
   const meta = params && isObj(params._meta) ? params._meta : null;
   const method = single && typeof single.method === "string" ? single.method : null;
   const modern = method !== "initialize" && ((meta !== null && META_VERSION in meta) || isModernVersion(hv) || method === "server/discover");
+  if (base.transport === "stdio") base = { ...base, bridgeVersion: bridgeVersionOf(headers) };
 
   if (modern && single && !isNotificationOrResponse(single)) {
     const metaVersion = meta?.[META_VERSION];

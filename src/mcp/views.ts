@@ -108,6 +108,9 @@ export function findingView(f: Finding, rules: Map<string, ConfigRuleInfo>, now:
     due: isoDate(f.dueAt),
     overdue: f.dueAt !== null && f.dueAt < now && (f.status === "open" || f.status === "acknowledged"),
     status: f.status,
+    // why a fixed finding was closed (code); "advisory.withdrawn": the source withdrew or dropped every advisory of it
+    fixReason: f.status === "fixed" ? (f.fixReason ?? null) : null,
+    withdrawnAt: f.status === "fixed" && f.fixReason === "advisory.withdrawn" ? isoDate(f.withdrawnAt ?? null) : null,
     severity: f.severity,
     confidence: f.confidence,
     package: c ? { ecosystem: shapeEcosystem(c.ecosystem), name: shapeNameData(c.ecosystem, c.name), version: shapeVersion(c.version), file: shapePath(c.sourceFile), direct: c.direct, dev: c.dev } : null,
@@ -130,7 +133,8 @@ export function findingLine(v: Record<string, unknown>): string {
   const flags = [v.kev ? "KEV" : null, typeof v.epss === "number" && v.epss >= 0.1 ? `EPSS ${(v.epss as number).toFixed(2)}` : null].filter(Boolean).join(", ");
   const links = (v.links as string[]).slice(0, 2).join(" ");
   const summary = v.summary ? `\n    ${v.summary}` : "";
-  return `- [${v.priority}${due}] ${v.kind} ${v.ref}${what ? ` in ${what}` : ""} (${v.severity}${flags ? `, ${flags}` : ""}, ${v.status}). ${v.action}${links ? ` ${links}` : ""}${summary}`;
+  const status = v.fixReason === "advisory.withdrawn" ? `${v.status}: withdrawn by source${v.withdrawnAt ? ` ${v.withdrawnAt}` : ""}` : v.status;
+  return `- [${v.priority}${due}] ${v.kind} ${v.ref}${what ? ` in ${what}` : ""} (${v.severity}${flags ? `, ${flags}` : ""}, ${status}). ${v.action}${links ? ` ${links}` : ""}${summary}`;
 }
 
 export function hitView(h: PackageHit, maxDetail: number): Record<string, unknown> {
@@ -149,6 +153,49 @@ export function hitView(h: PackageHit, maxDetail: number): Record<string, unknow
   };
 }
 
+/** What a package note means (check_packages). Czujka's own codes: never quoted, always explained (U-15). */
+export const NOTE_TEXT: Readonly<Record<string, string>> = {
+  only_prerelease_fix: "the only fixed version is a pre-release",
+  major_upgrade: "the safe version is a new major version: check for breaking changes",
+  no_clean_version: "no released version is free of known advisories",
+  needs_review: "an advisory's affected range cannot be evaluated for the candidate versions, so no safe version is proposed: check the advisories by hand or ask the user",
+  "ecosystem.unknown": "no public database covers this ecosystem",
+  "feed.missing": "the ecosystem's data is not downloaded yet or its feed is switched off",
+  feed_disabled_by_user: "the user switched off this ecosystem's feed: the answer is incomplete",
+  "feed.stale": "the ecosystem's data is old",
+  "feed.error": "the last download of the ecosystem's data failed",
+  "version.unparsed": "the ecosystem's version scheme cannot read this version: no safe version without a confirmed advisory",
+  "version.missing": "no version given: every advisory of the package is listed as needs_review",
+  "name.lookalike":
+    "the name is very close to a well-known package and is not known itself (possible typosquatting): confirm this is the package you meant before installing; informational, not a finding",
+};
+
+/**
+ * Package notes are codes the engine sets, never text from a database: each goes out bare as {code, meaning} (the
+ * key is not one of the quoted free-text keys), a code of an unexpected shape as REMOVED. A note with an argument
+ * ("name.lookalike:<name>", for the panel) goes out as its code alone; the argument travels shape-checked in its own
+ * field (packageView: lookalike).
+ */
+export function noteCodes(notes: readonly string[]): Array<{ code: string; meaning: string | null }> {
+  return notes.map((n) => {
+    const i = n.indexOf(":");
+    const bare = i < 0 ? n : n.slice(0, i);
+    const code = /^[a-z][a-z0-9_.]{0,63}$/.test(bare) ? bare : REMOVED;
+    return { code, meaning: NOTE_TEXT[code] ?? null };
+  });
+}
+
+/**
+ * Typosquatting hint for an agent: the well-known name, shape-checked, and the rule. A name known only from the
+ * user's projects in a namespace no public data names (likely internal: @company/x, com.company:x) is withheld:
+ * name null and withheld true, the panel shows it to the person (docs/BEZPIECZENSTWO.md).
+ */
+export function lookalikeView(p: PackageCheck): { name: string | null; rule: string; distance: number; withheld: boolean } | null {
+  const l = p.lookalike;
+  if (!l) return null;
+  return { name: l.privateName ? null : shapeNameData(p.query.ecosystem, l.name), rule: shapeToken(l.rule) ?? REMOVED, distance: l.distance, withheld: l.privateName };
+}
+
 export function packageView(p: PackageCheck, maxDetail: number): Record<string, unknown> {
   return {
     ecosystem: shapeEcosystem(p.query.ecosystem),
@@ -158,7 +205,8 @@ export function packageView(p: PackageCheck, maxDetail: number): Record<string, 
     severity: p.severity,
     safeVersion: shapeVersion(p.safeVersion),
     feedAgeMinutes: p.feedAgeMinutes,
-    notes: p.notes.map((n) => shapeToken(n)),
+    codes: noteCodes(p.notes),
+    lookalike: lookalikeView(p),
     hits: p.hits.slice(0, 20).map((h) => hitView(h, maxDetail)),
     moreHits: Math.max(0, p.hits.length - 20),
   };

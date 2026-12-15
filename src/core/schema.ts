@@ -1,6 +1,8 @@
 // SQLite schema. One file, WAL. Migrations are append-only: add a new entry, never edit an old one.
 // Time columns are Unix milliseconds unless the name ends with _date (then YYYY-MM-DD text).
 
+import type { Database } from "bun:sqlite";
+
 // ---- SQL fragments for migration 2 (search helpers). Kept here so the migration text stays readable.
 const ECO_OVERFLOW = "4611686018427387904"; // 1 << 62
 const isCve = (x: string) => `(upper(${x}) GLOB 'CVE-[0-9][0-9][0-9][0-9]-[0-9]*' AND substr(${x}, 10) NOT GLOB '*[^0-9]*')`;
@@ -21,7 +23,79 @@ const refreshCves = (adv: string) => `DELETE FROM adv_cve WHERE rid = (SELECT ro
       WHERE s.id = ${adv} AND al.kind != 'related' AND ${isCve("al.alias")};
   UPDATE adv_search SET ${KEV_OF_ROW}, ${EPSS_OF_ROW} WHERE id = ${adv};`;
 
-export const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
+/**
+ * Full-text index without a copy of the text (migration 6): the text lives in advisory (summary, details) and is
+ * only tokenised here. contentless_unindexed keeps the UNINDEXED id column readable (readers select id), and
+ * contentless_delete lets the importer delete by rowid. Needs SQLite 3.48+ (Bun bundles a newer one); older
+ * SQLite keeps the full table from migration 1 (meta fts.format = "full").
+ * Never rename this table: SQLite 3.53 renames every shadow table except %_content of a contentless_unindexed
+ * table, which breaks it. It is created under its final name.
+ */
+export const FTS_COLUMNS = "id UNINDEXED, summary, details, packages, aliases";
+export const FTS_CONTENTLESS = `content = '', contentless_delete = 1, contentless_unindexed = 1, tokenize = 'unicode61 remove_diacritics 2'`;
+/** Name of the full-text table with the copied text while migration 6 moves its rows (meta fts.phase = "copy"). */
+export const FTS_OLD = "advisory_fts_old";
+
+/** True when this SQLite can create the contentless full-text table. */
+export function supportsContentlessFts(db: Database): boolean {
+  try {
+    db.run(`CREATE VIRTUAL TABLE temp.czujka_fts_probe USING fts5(${FTS_COLUMNS}, ${FTS_CONTENTLESS})`);
+    db.run("DROP TABLE temp.czujka_fts_probe");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const setMeta = (db: Database, key: string, value: string) =>
+  db.run("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value]);
+
+/**
+ * Migration 6: advisory_fts without its copy of the text (about a third of a full database). An empty index is
+ * replaced at once. A filled one is renamed to advisory_fts_old and the engine copies its rows into the new table
+ * in small steps in the background (src/engine/search.ts, meta fts.phase "copy"); readers use the old table until
+ * the copy is done, the importer already writes the new one.
+ */
+function ftsWithoutCopy(db: Database): void {
+  if (!supportsContentlessFts(db)) {
+    setMeta(db, "fts.format", "full");
+    return;
+  }
+  const filled = !!db.query("SELECT 1 FROM advisory_fts LIMIT 1").get();
+  if (filled) db.run(`ALTER TABLE advisory_fts RENAME TO ${FTS_OLD}`);
+  else db.run("DROP TABLE advisory_fts");
+  db.run(`CREATE VIRTUAL TABLE advisory_fts USING fts5(${FTS_COLUMNS}, ${FTS_CONTENTLESS})`);
+  setMeta(db, "fts.format", "contentless");
+  setMeta(db, "fts.phase", filled ? "copy" : "");
+  setMeta(db, "fts.cursor", "");
+}
+
+/**
+ * Last part of migration 6, run by openDb: once the engine has copied every row (meta fts.phase = "drop"), the old
+ * table goes. A drop of several hundred megabytes holds the database for a second or two, so it happens at start
+ * (before the panel, the API or a feed run need the event loop), not in a background step. The freed pages are
+ * reused by later imports; `VACUUM` gives them back to the file system.
+ */
+export function finishFtsMigration(db: Database): number {
+  const phase = db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get("fts.phase")?.value;
+  if (phase !== "drop") return 0;
+  const t0 = performance.now();
+  db.transaction(() => {
+    db.run(`DROP TABLE IF EXISTS ${FTS_OLD}`);
+    setMeta(db, "fts.phase", "");
+  })();
+  return performance.now() - t0;
+}
+
+export interface Migration {
+  version: number;
+  /** DDL and data changes, run in one transaction with the version bump. */
+  sql?: string;
+  /** Code step after sql, same transaction (for decisions SQL cannot make, e.g. what this SQLite supports). */
+  run?: (db: Database) => void;
+}
+
+export const MIGRATIONS: ReadonlyArray<Migration> = [
   {
     version: 1,
     sql: `
@@ -378,10 +452,105 @@ END;
 UPDATE advisory SET malicious = 1 WHERE malicious = 0 AND cwe LIKE '%"CWE-506"%';
 `,
   },
+  {
+    // Work orders: a person asks, from the panel, for a fix to be rolled out in a project. Coding agents of that
+    // project pick them up (Claude Code hook, MCP list_orders / claim_order / complete_order). Private data.
+    version: 4,
+    sql: `
+CREATE TABLE work_order (
+  id INTEGER PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  finding_ids TEXT NOT NULL DEFAULT '[]',   -- JSON number[]
+  title TEXT NOT NULL,
+  ecosystem TEXT,
+  name TEXT,
+  version TEXT,
+  target_version TEXT,
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',   -- pending | claimed | done | failed | cancelled
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  claimed_at INTEGER,
+  claimed_by TEXT,
+  closed_at INTEGER,
+  closed_by TEXT,
+  result TEXT
+);
+CREATE INDEX work_order_status ON work_order(status, project_id);
+`,
+  },
+  {
+    // "Withdrawn by source": an advisory that vanished from every feed carrying it leaves a tombstone (id, source,
+    // when, last summary, its packages for the narrowed re-match). A finding closed because its advisories were
+    // withdrawn or vanished says so (fix_reason "advisory.withdrawn", withdrawn_at); every other closure keeps its
+    // reason too (U-23 codes), so the panel and agents see why a finding is no longer open. When the advisory comes
+    // back, the import removes the tombstone and the next match reopens the finding as usual.
+    version: 5,
+    sql: `
+CREATE TABLE advisory_tombstone (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  feed_id TEXT,
+  vanished_at INTEGER NOT NULL,
+  summary TEXT,
+  aliases TEXT NOT NULL DEFAULT '[]',    -- JSON string[] (alias and upstream ids)
+  packages TEXT NOT NULL DEFAULT '[]'    -- JSON [{ecosystem, name}] (bounded)
+) WITHOUT ROWID;
+CREATE INDEX advisory_tombstone_at ON advisory_tombstone(vanished_at);
+ALTER TABLE finding ADD COLUMN fix_reason TEXT;      -- why a finding is fixed: version.changed, advisory.withdrawn, ...
+ALTER TABLE finding ADD COLUMN withdrawn_at INTEGER; -- fix_reason advisory.withdrawn: when the source withdrew or dropped it
+`,
+  },
+  {
+    // Full-text index without its copy of the text, see ftsWithoutCopy(). Shortened MAL reports (osv-parse.ts
+    // shortenMalDetails) reach existing rows through the same background copy.
+    version: 6,
+    run: ftsWithoutCopy,
+  },
+  {
+    // Optional CVE-level feeds (off by default): NVD JSON 2.0 data feeds and CVE List V5. One row per CVE and feed.
+    // They never create advisories or findings on their own: the engine reads them to fill CVSS, severity and CWE
+    // that an advisory with a CVE id or alias lacks, and the technology check lists NVD CPE ranges as needs_review.
+    version: 7,
+    sql: `
+CREATE TABLE cve_info (
+  cve_id TEXT NOT NULL,
+  feed_id TEXT NOT NULL,                 -- nvd | cvelist
+  state TEXT,                            -- NVD vulnStatus (Analyzed, Rejected, ...) or CVE state (PUBLISHED, REJECTED)
+  published INTEGER,
+  modified INTEGER,
+  cvss3_score REAL,
+  cvss3_vector TEXT,
+  cvss4_score REAL,
+  cvss4_vector TEXT,
+  cwe TEXT NOT NULL DEFAULT '[]',        -- JSON string[]
+  summary TEXT,                          -- first sentence of the English description, at most 300 characters
+  sig TEXT NOT NULL,                     -- hash of the stored fields and CPE rows (change detection)
+  PRIMARY KEY (cve_id, feed_id)
+) WITHOUT ROWID;
+CREATE INDEX cve_info_feed ON cve_info(feed_id, cve_id);
+
+-- Vulnerable CPE match criteria from NVD configurations (application part only, bounded per CVE). Used only by
+-- the technology check, never for package findings.
+CREATE TABLE cve_cpe (
+  id INTEGER PRIMARY KEY,
+  cve_id TEXT NOT NULL,
+  vendor TEXT NOT NULL,
+  product TEXT NOT NULL,
+  version TEXT,                          -- exact version from the CPE name; NULL when "*"
+  start_incl TEXT,
+  start_excl TEXT,
+  end_incl TEXT,
+  end_excl TEXT
+);
+CREATE INDEX cve_cpe_product ON cve_cpe(product, vendor);
+CREATE INDEX cve_cpe_cve ON cve_cpe(cve_id);
+`,
+  },
 ];
 
 /** Tables that hold only public data. "Rebuild data" may drop them; nothing private is lost. */
-export const PUBLIC_TABLES = ["advisory", "advisory_feed", "alias", "affected", "reference", "kev", "epss", "eol", "eol_product", "euvd", "cwe", "advisory_fts"] as const;
+export const PUBLIC_TABLES = ["advisory", "advisory_feed", "alias", "affected", "reference", "kev", "epss", "eol", "eol_product", "euvd", "cwe", "advisory_fts", "advisory_tombstone", "cve_info", "cve_cpe"] as const;
 
 /** Tables that describe the user's machine. Never exported, never sent anywhere. */
-export const PRIVATE_TABLES = ["project", "component", "finding", "event", "notification", "saved_query", "setting"] as const;
+export const PRIVATE_TABLES = ["project", "component", "finding", "event", "notification", "saved_query", "setting", "work_order"] as const;

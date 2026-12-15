@@ -251,6 +251,8 @@ export function createOutbound(o: OutboundOptions): Outbound {
       let written = 0;
       let lastProgress = 0;
       try {
+        // U-11: the file just created is the one in the checked cache folder (no link, junction or share on the way)
+        opts.checkFile?.(fd, tmp);
         bytes = await pump(
           res.body,
           maxBytes,
@@ -272,6 +274,7 @@ export function createOutbound(o: OutboundOptions): Outbound {
         const encoded = (res.headers.get("content-encoding") ?? "identity").toLowerCase() !== "identity";
         if (total !== null && !encoded && bytes !== total) throw new CzujkaError("outbound.truncated", 502, { ...ctx, expected: total, got: bytes });
         fsyncSync(fd);
+        opts.checkFile?.(fd, tmp);
         closeSync(fd);
         fd = null;
         renameSync(tmp, destFile);

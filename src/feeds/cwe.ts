@@ -4,7 +4,7 @@
 
 import { tx } from "../core/db.ts";
 import { type AdapterResult, type FeedAdapter, type FeedDef, type FeedRun, FeedError, checkShrink, downloadToCache, shrinkOf, openVerified, unchangedResult } from "./adapter.ts";
-import { ZipReader } from "./zip.ts";
+import { ZIP_FEED_LIMITS, ZipReader } from "./zip.ts";
 
 export const CWE_URL = "https://cwe.mitre.org/data/xml/cwec_latest.xml.zip";
 /** The catalogue XML is ~19 MB, above the default per-entry cap. */
@@ -68,7 +68,7 @@ class CweAdapter implements FeedAdapter {
     const dl = await downloadToCache(r, CWE_URL, "cwe.xml.zip", "lm", 64_000_000);
     if (dl.notModified || dl.sameHash) return unchangedResult(count(), dl.bytes, { etag: dl.etag, lastModified: dl.lastModified });
     r.progress("parse", 0, null);
-    const zip = ZipReader.fromFd(await openVerified(r, dl));
+    const zip = await ZipReader.fromFd(await openVerified(r, dl), { limits: ZIP_FEED_LIMITS.cwe, signal: r.signal });
     let xml: string;
     try {
       const entry = [...zip.entries()].find((e) => e.flat && e.name.toLowerCase().endsWith(".xml"));

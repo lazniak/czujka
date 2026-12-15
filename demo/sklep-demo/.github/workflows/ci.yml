@@ -1,14 +1,20 @@
 name: CI
 on:
-  pull_request_target:
-permissions: write-all
+  pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - uses: tj-actions/changed-files@v35
-      - run: echo "Tytuł: ${{ github.event.pull_request.title }}"
-      - run: npm install && npm test
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+      - name: Tytuł PR
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: echo "Tytuł: $PR_TITLE"
+      - run: npm ci --ignore-scripts && npm test

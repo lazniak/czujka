@@ -224,9 +224,10 @@ describe("U-07: settings follow the repository, not the path", () => {
     expect(r.structuredContent.open.P1).toBe(1);
     expect(r.structuredContent.blocked).toBe(true);
     expect(text(r)).toContain("is a git worktree of project svc");
-    // control: the same copy without the .git file is a new project at the defaults
+    // control: a folder without the .git file is a new project at the defaults (its lockfile differs: an identical
+    // one would make it a plain copy of the worktree's project, V-09)
     const plain = m.dir("worktrees", "svc-copy");
-    writeLock(plain, { express: "4.0.0" });
+    writeLock(plain, { express: "4.0.0", "left-pad": "1.3.0" });
     const c = await m.call("scan_project", { path: plain });
     expect(c.structuredContent.project.exposure).toBe("internal");
     expect(c.structuredContent.open.P2).toBe(1);
@@ -289,9 +290,10 @@ describe("U-23: a lockfile that disappears never closes its findings on its own"
     expect(text(r)).toContain("BLOCKED (source.vanished)");
     const open = m.modules.engine.listFindings({ projectId: id, status: ["open"], limit: 10, offset: 0 }).items;
     expect(open.length).toBe(1);
-    // moved into a skipped folder: the same
-    mkdirSync(join(dir, "node_modules"));
-    renameSync(join(dir, "package-lock.json.bak"), join(dir, "node_modules", "package-lock.json"));
+    // moved into a folder the scan never reads (a package folder inside node_modules; node_modules' own level is
+    // read since round 5): the same
+    mkdirSync(join(dir, "node_modules", "pkg"), { recursive: true });
+    renameSync(join(dir, "package-lock.json.bak"), join(dir, "node_modules", "pkg", "package-lock.json"));
     expect((await m.call("scan_project", { path: dir })).structuredContent.blockReasons).toContain("source.vanished");
     // an agent cannot confirm
     let refused = "";

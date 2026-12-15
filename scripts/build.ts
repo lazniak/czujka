@@ -1,6 +1,7 @@
 // Builds single-file binaries with `bun build --compile`.
 //   bun scripts/build.ts                       all targets
 //   bun scripts/build.ts --target bun-windows-x64
+// The scan worker (src/scan/worker.ts) is a second entry point of the same compile (U-22).
 // Embedded at compile time through imports: panel files (scripts/embed-ui.ts output), package.json (self-check
 // deps.own), icons and the Windows tray/toast scripts (src/platform/app-files.ts, notify.ts).
 // Output: dist/czujka-<os>-<arch>[.exe] and dist/SHA256SUMS.
@@ -14,6 +15,8 @@ const ROOT = dirname(import.meta.dir);
 const DIST = join(ROOT, "dist");
 const TARGETS = ["bun-windows-x64", "bun-linux-x64", "bun-linux-arm64", "bun-darwin-x64", "bun-darwin-arm64"] as const;
 type Target = (typeof TARGETS)[number];
+/** Entry point of the scan worker, bundled next to src/cli/main.ts (see main()). */
+const WORKER_ENTRY = "src/scan/worker.ts";
 
 function outName(t: Target): string {
   const [, os, arch] = t.split("-") as [string, string, string];
@@ -56,7 +59,10 @@ function main(): void {
   mkdirSync(DIST, { recursive: true });
   for (const t of targets) {
     const out = join(DIST, outName(t));
-    const cmd = [process.execPath, "build", "src/cli/main.ts", "--compile", "--minify", "--sourcemap=none", `--target=${t}`, `--outfile=${out}`];
+    // src/scan/worker.ts is a second entry point: the scan worker (U-22) is embedded at scan/worker.ts inside the
+    // executable, where src/scan/offthread.ts workerUrl() looks for it. Without it every scan would run on the main
+    // thread (event scan.worker_unavailable).
+    const cmd = [process.execPath, "build", "src/cli/main.ts", WORKER_ENTRY, "--compile", "--minify", "--sourcemap=none", `--target=${t}`, `--outfile=${out}`];
     // Windows resource metadata can only be written by a Windows host.
     if (t === "bun-windows-x64" && process.platform === "win32") {
       cmd.push(

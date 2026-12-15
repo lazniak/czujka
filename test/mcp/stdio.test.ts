@@ -62,7 +62,7 @@ describe("S-05: the bridge sends the token only after a proof", () => {
   test("the real daemon passes the check", async () => {
     const { code, out } = await runBridge(`${r.base}/mcp`, r.token, [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })], true);
     expect(code).toBe(0);
-    expect(JSON.parse(out[0]!).result.tools).toHaveLength(11);
+    expect(JSON.parse(out[0]!).result.tools).toHaveLength(14);
   });
 });
 
@@ -84,7 +84,7 @@ describe("stdio bridge", () => {
     for (const m of msgs) expect(m.jsonrpc).toBe("2.0");
     const byId = new Map(msgs.map((m) => [m.id, m]));
     expect(byId.get(1).result.protocolVersion).toBe("2025-06-18");
-    expect(byId.get(2).result.tools).toHaveLength(11);
+    expect(byId.get(2).result.tools).toHaveLength(14);
     expect(byId.get(3).result.structuredContent.version).toBe("0.0.1a");
     expect(byId.get("d").result.supportedVersions[0]).toBe(MODERN);
     expect(byId.get(4).result.resultType).toBe("complete");

@@ -272,7 +272,7 @@ if (!before) {
   const n0 = rematches();
   engine.start();
   const lag = await loopLag(async () => {
-    bus.emit("feed.finished", { feedId: "osv:npm", outcome: "updated", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 0, touchedAdvisories: [] });
+    bus.emit("feed.finished", { feedId: "osv:npm", outcome: "updated", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 0, touchedAdvisories: [], touchedTruncated: false });
     const until = Date.now() + 600_000;
     while (rematches() === n0 && Date.now() < until) await Bun.sleep(20);
   });

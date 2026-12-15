@@ -13,9 +13,10 @@ let base: string;
 beforeAll(() => {
   base = mkdtempSync(join(tmpdir(), "czujka-round4-"));
 });
+// The folder holds a tree of more than 5000 folders: removing it takes seconds on Windows, more under load.
 afterAll(() => {
   rmSync(base, { recursive: true, force: true });
-});
+}, 120_000);
 
 let n = 0;
 function tree(files: Record<string, string>): string {
@@ -182,9 +183,15 @@ describe("U-08: no file switches the probe of a skipped folder off; separate che
     expect(hasEventStream(other)).toBe(true);
   });
 
-  test("a submodule (.git file) in vendor/: not read, but named (scan.nested_repo)", async () => {
+  test("a submodule-like .git file in vendor/ (no repository around it): read, and named (scan.nested_repo)", async () => {
+    // review 5 (U-08 rest): no .git around, so the pointer leads nowhere: a foreign repository copied in, read
     const r = await scan({ "vendor/lib/.git": "gitdir: ../../.git/modules/lib\n", "vendor/lib/package-lock.json": MALICIOUS_LOCK });
-    expect(codes(r)).toContain("scan.nested_repo vendor/lib");
+    expect(codes(r)).toContain("scan.nested_repo vendor/lib vendored");
+    expect(hasEventStream(r)).toBe(true);
+    // with a repository around it the same pointer is a submodule: probed by name, also read
+    const s = await scan({ ".git/HEAD": "ref: refs/heads/main\n", "vendor/lib/.git": "gitdir: ../../.git/modules/lib\n", "vendor/lib/package-lock.json": MALICIOUS_LOCK });
+    expect(codes(s)).toContain("scan.nested_repo vendor/lib submodule");
+    expect(hasEventStream(s)).toBe(true);
   });
 
   // no false alarm
@@ -212,11 +219,13 @@ describe("U-08: no file switches the probe of a skipped folder off; separate che
     expect(r.components.map((c) => c.name)).toEqual(["lodash"]);
   });
 
-  test("repository with .claude/worktrees/x holding a real .git entry: informational only", async () => {
+  test("repository with .claude/worktrees/x holding a hand-written .git file: read (a real worktree is not)", async () => {
+    // review 5 (U-08 rest): the pointer has no git back link, so it is not a worktree; real worktrees made by
+    // `git worktree add` are passed over (test/scan/nested-repo.test.ts)
     const r = await scan({ "package.json": JSON.stringify({ dependencies: { lodash: "4.17.21" } }), ".claude/worktrees/x/.git": "gitdir: ../../../.git/worktrees/x\n", ".claude/worktrees/x/package-lock.json": MALICIOUS_LOCK });
-    expect(codes(r)).toEqual(["scan.nested_repo .claude/worktrees/x"]);
+    expect(codes(r)).toEqual(["scan.nested_repo .claude/worktrees/x vendored"]);
     expect(isIncomplete(r)).toBe(false);
-    expect(hasEventStream(r)).toBe(false);
+    expect(hasEventStream(r)).toBe(true);
   });
 });
 
@@ -339,7 +348,7 @@ describe("U-19, U-20: skipped folders and links are not silent", () => {
     expect(r.files).not.toContain("dist/app/main.js");
   });
 
-  test("a link to a folder gives scan.reparse_point", async () => {
+  test("a link to a folder outside the root gives scan.link_outside (incomplete)", async () => {
     const outside = tree({ "requirements.txt": "outside-pkg==1.0\n" });
     const root = tree({ "requirements.txt": "inside==1.0\n" });
     try {
@@ -348,7 +357,8 @@ describe("U-19, U-20: skipped folders and links are not silent", () => {
       return; // links not available here
     }
     const r = await scanPath(root);
-    expect(codes(r)).toContain("scan.reparse_point sub");
+    expect(codes(r)).toContain("scan.link_outside sub outside");
+    expect(isIncomplete(r)).toBe(true);
     expect(comp(r, "outside-pkg")).toBeUndefined();
   });
 

@@ -4,7 +4,7 @@
 import type { Db } from "../core/db.ts";
 import { parseJson } from "../core/db.ts";
 import { normalizeName, resolveEcosystem } from "../core/ecosystems.ts";
-import type { Confidence, Finding, FindingKind, FindingStatus, Guidelines, IgnoreRule, Priority, Project, Severity } from "../core/types.ts";
+import type { Confidence, Finding, FindingFixReason, FindingKind, FindingStatus, Guidelines, IgnoreRule, Priority, Project, Severity } from "../core/types.ts";
 import { computePriority, dueAt } from "./priority.ts";
 import { PRIORITY_RANK, localDate } from "./util.ts";
 
@@ -62,6 +62,9 @@ export interface FindingRaw {
   resolved_at: number | null;
   status_reason: string | null;
   status_until: string | null;
+  /** Schema 5; absent in rows read through older queries. */
+  fix_reason?: string | null;
+  withdrawn_at?: number | null;
 }
 
 export function findingFrom(r: FindingRaw): Finding {
@@ -85,6 +88,8 @@ export function findingFrom(r: FindingRaw): Finding {
     resolvedAt: r.resolved_at,
     statusReason: r.status_reason,
     statusUntil: r.status_until,
+    fixReason: r.status === "fixed" ? ((r.fix_reason ?? null) as FixReason | null) : null,
+    withdrawnAt: r.status === "fixed" ? (r.withdrawn_at ?? null) : null,
   };
 }
 
@@ -146,20 +151,28 @@ export interface ReconcileScope {
   /**
    * U-23: what the scan saw, to give every closed finding its reason: files read or holding components (relative,
    * as in Component.sourceFile) and "ecosystem\0name\0sourceFile" of every stored component. Absent (a rematch after
-   * a feed update): every closure has the reason "advisory.changed".
+   * a feed update): every closure has the reason "advisory.changed". versions (V-06): scopeKeyOf of every stored
+   * component; a vulnerability or malicious finding whose package is still there in the same version was closed by a
+   * change of the record (empty range, another package name), never by the project: "advisory.changed".
    */
-  present?: { files: ReadonlySet<string>; pkgs: ReadonlySet<string>; fold?: (s: string) => string };
+  present?: { files: ReadonlySet<string>; pkgs: ReadonlySet<string>; fold?: (s: string) => string; versions?: ReadonlySet<string> };
+  /**
+   * "Withdrawn by source": when every advisory of a vulnerability or malicious-package finding was withdrawn by its
+   * source or vanished from it, the time of that (ms); null otherwise. Such a finding is closed with the reason
+   * "advisory.withdrawn" instead of the reason from what the scan saw.
+   */
+  withdrawnOf?: (f: Finding) => number | null;
 }
 
 /** Why a finding was closed as fixed (U-23). */
-export type FixReason = "version.changed" | "package.removed" | "source.vanished" | "config.resolved" | "advisory.changed";
+export type FixReason = FindingFixReason;
 
 export interface ReconcileResult {
   inserted: Finding[];
   escalated: Array<{ finding: Finding; from: Priority }>;
   fixed: number;
   /** U-23: every finding closed as fixed in this pass, with its reason. */
-  fixedList: Array<{ id: number; refId: string; reason: FixReason }>;
+  fixedList: Array<{ id: number; refId: string; reason: FixReason; kind: FindingKind; component: Finding["component"] }>;
   changed: boolean;
 }
 
@@ -172,6 +185,7 @@ export function fixReasonOf(f: Pick<Finding, "kind" | "component" | "evidence">,
     const file = typeof f.evidence.file === "string" ? f.evidence.file : null;
     return file && !present.files.has(fold(file)) ? "source.vanished" : "config.resolved";
   }
+  if ((f.kind === "vulnerability" || f.kind === "malicious") && present.versions?.has(scopeKeyOf(c)!)) return "advisory.changed";
   if (present.pkgs.has(fold(`${c.ecosystem}\u0000${c.name}\u0000${c.sourceFile}`))) return "version.changed";
   return present.files.has(fold(c.sourceFile)) ? "package.removed" : "source.vanished";
 }
@@ -198,9 +212,9 @@ export class FindingStore {
       [string, string, string | null, string, string, number | null, string, string, string | null, string, string, number, number, number | null, string | null, string | null, number]
     >(
       `UPDATE finding SET kind = ?, ref_id = ?, component = ?, severity = ?, priority = ?, due_at = ?, status = ?, confidence = ?, fixed_version = ?,
-       reasons = ?, evidence = ?, first_seen = ?, last_seen = ?, resolved_at = ?, status_reason = ?, status_until = ? WHERE id = ?`,
+       reasons = ?, evidence = ?, first_seen = ?, last_seen = ?, resolved_at = ?, status_reason = ?, status_until = ?, fix_reason = NULL, withdrawn_at = NULL WHERE id = ?`,
     );
-    this.markFixed = db.query<unknown, [number, number]>("UPDATE finding SET status = 'fixed', resolved_at = ? WHERE id = ?");
+    this.markFixed = db.query<unknown, [number, string, number | null, number]>("UPDATE finding SET status = 'fixed', resolved_at = ?, fix_reason = ?, withdrawn_at = ? WHERE id = ?");
   }
 
   /**
@@ -394,6 +408,8 @@ export class FindingStore {
         resolvedAt,
         statusReason,
         statusUntil,
+        fixReason: null,
+        withdrawnAt: null,
       };
       if (reopened) {
         res.inserted.push(f);
@@ -420,9 +436,11 @@ export class FindingStore {
         const s = scopeKeyOf(f.component);
         if (!s || !scope.scopeKeys.has(s)) continue;
       }
-      this.markFixed.run(now, f.id);
+      const withdrawnAt = (f.kind === "vulnerability" || f.kind === "malicious") && scope.withdrawnOf ? scope.withdrawnOf(f) : null;
+      const reason: FixReason = withdrawnAt !== null ? "advisory.withdrawn" : fixReasonOf(f, scope.present);
+      this.markFixed.run(now, reason, withdrawnAt, f.id);
       res.fixed++;
-      res.fixedList.push({ id: f.id, refId: f.refId, reason: fixReasonOf(f, scope.present) });
+      res.fixedList.push({ id: f.id, refId: f.refId, reason, kind: f.kind, component: f.component });
       res.changed = true;
     }
     return res;

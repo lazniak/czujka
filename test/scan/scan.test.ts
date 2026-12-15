@@ -100,7 +100,7 @@ describe("scanPath", () => {
     expect(r.files).not.toContain("dist/assets/app.js");
   });
 
-  test("symbolic links and junctions are never followed", async () => {
+  test("symbolic links and junctions out of the root are never followed", async () => {
     const outside = tree("outside", { "requirements.txt": "outside-pkg==1.0.0\n" });
     const root = tree("links", { "requirements.txt": "inside==1.0.0\n" });
     let linked = false;
@@ -131,7 +131,7 @@ describe("scanPath", () => {
   });
 
   test("unreadable manifests give manifest.parse_failed, the scan goes on", async () => {
-    const root = tree("broken", { "package-lock.json": "{ not json", "Cargo.lock": '[[package]]\nname = "x"\nversion = ', "go.mod": "require github.com/a/b v1.0.0\n" });
+    const root = tree("broken", { "package-lock.json": "{ not json", "Cargo.lock": '[[package]]\nname = "x"\nversion = ', "go.mod": "module x\n\nrequire github.com/a/b v1.0.0\n" });
     const r = await scanPath(root);
     const failed = r.warnings.filter((w) => w.code === "manifest.parse_failed").map((w) => w.file);
     expect(failed.sort()).toEqual(["Cargo.lock", "package-lock.json"]);

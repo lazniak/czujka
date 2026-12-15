@@ -421,15 +421,24 @@ describe("licence families and other helpers", () => {
     expect(k({ code: "manifest.parse_failed", file: "pnpm-lock.yaml", detail: "yaml:too_many_nodes" }).key).toBe("scanWarn.manifest.parse_failed.too_many_nodes");
     expect(k({ code: "manifest.parse_failed", file: "a.json", detail: "json:bad_token@3" }).key).toBe("scanWarn.manifest.parse_failed");
     expect(k({ code: "manifest.unsupported", file: "setup.py", detail: "setup.py" }).key).toBe("scanWarn.manifest.unsupported.setup");
+    // S-13: a folder that vanished or was swapped during the scan has its own sentence
+    expect(k({ code: "scan.failed", detail: "scan.path_refused" }).key).toBe("scanWarn.scan.failed.scan.path_refused");
+    expect(k({ code: "scan.failed", detail: "project.path_not_found" }).key).toBe("scanWarn.scan.failed.project.path_not_found");
+    expect(k({ code: "scan.failed", detail: "scan.error" }).key).toBe("scanWarn.scan.failed");
     expect(k({ code: "manifest.unsupported", file: "pyproject.toml", detail: "pyproject.toml:dynamic" }).key).toBe("scanWarn.manifest.unsupported.dynamic");
     expect(k({ code: "scan.skipped_dir_not_probed", file: "packages", detail: "ref:package.json" })).toMatchObject({ key: "scanWarn.scan.skipped_dir_not_probed.ref", params: { manifest: "package.json" } });
     expect(k({ code: "scan.skipped_dir_not_probed", file: "vendor", detail: "entries:5000" }).key).toBe("scanWarn.scan.skipped_dir_not_probed.entries");
+    expect(k({ code: "scan.skipped_dir_not_probed", file: "vendor/r32", detail: "repos:32" })).toMatchObject({ key: "scanWarn.scan.skipped_dir_not_probed.repos", params: { n: 32 } });
+    for (const kind of ["worktree", "submodule", "vendored"]) expect(k({ code: "scan.nested_repo", file: "vendor/lib", detail: kind }).key).toBe(`scanWarn.scan.nested_repo.${kind}`);
+    expect(k({ code: "scan.nested_repo", file: "vendor/lib", detail: "other" }).key).toBe("scanWarn.scan.nested_repo");
     expect(k({ code: "manifest.custom_registry", file: "requirements.txt", detail: "index-url:pypi.example.com" }).params.host).toBe("pypi.example.com");
     expect(k({ code: "brand.new", file: "x" })).toMatchObject({ key: "scanWarn.unknown", params: { code: "brand.new" } });
     for (const w of [
       { code: "rule.crashed", file: "Dockerfile", detail: "docker.root_user" },
       { code: "source.vanished", file: "api/requirements.txt", detail: "4" },
       { code: "scan.nested_repo", file: "vendor/lib" },
+      { code: "scan.nested_repo", file: "vendor/lib", detail: "vendored" },
+      { code: "scan.skipped_dir_not_probed", file: "vendor/r32", detail: "repos:32" },
       { code: "scan.timeout", file: "a/package-lock.json", detail: "unread:7" },
       { code: "manifest.include_missing", file: "requirements.txt", detail: "unresolved" },
     ]) expect(data.scanWarnText(w, tPl, hasPl)).not.toMatch(/\{\w+\}/);
@@ -457,5 +466,63 @@ describe("licence families and other helpers", () => {
     expect(data.effectiveLight({ light: "ok", blockReasons: ["data.missing"] })).toBe("warn");
     expect(data.validateGuidelines({ gateExemptEcosystems: ["Conan"] }, Date.now())).toEqual([]);
     expect(data.validateGuidelines({ gateExemptEcosystems: "Conan" }, Date.now()).length).toBe(1);
+  });
+});
+
+describe("live events", () => {
+  test("the panel subscribes to every bus event (scan.progress included)", async () => {
+    const sse = await load(join(LIB, "sse.js"));
+    const bus = readFileSync(resolve(import.meta.dir, "../../src/core/bus.ts"), "utf8");
+    const body = bus.slice(bus.indexOf("export interface BusEvents"), bus.indexOf("type Handler"));
+    const names = [...body.matchAll(/^\s+"([a-z.]+)":/gm)].map((m) => m[1]);
+    expect(names).toContain("scan.progress");
+    expect([...sse.BUS_EVENTS].sort()).toEqual(names.sort());
+  });
+});
+
+describe("composite gate, list freshness and review dates in the panel", () => {
+  test("a list row not checked for freshness (stale: null) is never green; an old answer without the field stays as it was", () => {
+    expect(data.freshnessUnknown({ stale: null })).toBe(true);
+    expect(data.freshnessUnknown({})).toBe(false);
+    expect(data.effectiveLight({ light: "ok", blockReasons: [], stale: null })).toBe("unknown");
+    expect(data.effectiveLight({ light: "ok", blockReasons: [], stale: false })).toBe("ok");
+    expect(data.effectiveLight({ light: "ok", blockReasons: [] })).toBe("ok");
+  });
+
+  test("start headline: nothing to do but a repository changed (or was not checked) is not 'all clear'", () => {
+    const ov = (stale: boolean | null) => ({ light: "ok", projects: [{ kind: "repo", lastScanAt: 1, stale }] });
+    const sum = { todo: 0, urgent: 0, urgentDue: null };
+    expect(sentences.headlineGroups(ov(false), sum, 0, t, "pl")).toEqual({ title: "start.headline.ok", tone: "ok" });
+    expect(sentences.headlineGroups(ov(true), sum, 0, t, "pl")).toEqual({ title: "start.headline.stale", tone: "unknown" });
+    expect(sentences.headlineGroups(ov(null), sum, 0, t, "pl")).toEqual({ title: "start.headline.unchecked", tone: "unknown" });
+  });
+
+  test("reviewBy is checked in hand-written guidelines; dates are local days", () => {
+    expect(data.validateGuidelines({ blockAt: "never", reviewBy: { blockAt: "2027-01-01" } }, Date.now())).toEqual([]);
+    expect(data.validateGuidelines({ reviewBy: { blockAt: "soon" } }, Date.now()).map((x: any) => x.code)).toEqual(["gl.reviewDate"]);
+    expect(data.validateGuidelines({ reviewBy: { note: "2027-01-01" } }, Date.now()).map((x: any) => x.code)).toEqual(["gl.unknownKey"]);
+    expect(data.addDaysTo("2026-12-30", 3)).toBe("2027-01-02");
+    expect(data.localDay(new Date(2026, 11, 5, 23, 30).getTime())).toBe("2026-12-05");
+  });
+
+  test("renewing and removing an exception", () => {
+    const now = new Date(2026, 11, 5, 12).getTime();
+    const g = { exclude: ["a"], reviewBy: { exclude: "2026-11-01" } };
+    expect(data.withFreshReview(g, "exclude", now).reviewBy).toEqual({ exclude: "2027-03-05" });
+    const running = { exclude: ["a"], reviewBy: { exclude: "2027-01-01" } };
+    expect(data.withFreshReview(running, "exclude", now)).toBe(running);
+    expect(data.withoutLoosening({ blockAt: "never", exclude: ["a"], reviewBy: { blockAt: "2027-01-01", exclude: "2027-01-01" } }, "blockAt")).toEqual({ exclude: ["a"], reviewBy: { exclude: "2027-01-01" } });
+    expect(data.withoutLoosening({ blockAt: "never", reviewBy: { blockAt: "2027-01-01" } }, "blockAt")).toEqual({});
+    expect(data.loosensGate({ minSeverity: "unknown" }, "minSeverity")).toBe(false);
+    expect(data.loosensGate({ gateExemptEcosystems: ["Hex"] }, "gateExemptEcosystems")).toBe(true);
+  });
+
+  test("notification and event sentences name the setting whose review date passed", () => {
+    const c = { t: tPl, has: hasPl, lang: "pl" };
+    const n = logtext.notificationText({ code: "guidelines.review_expired", params: { projectName: "sklep", setting: "blockAt", until: "2026-12-01" } }, c);
+    expect(n).toContain("sklep");
+    expect(n).toContain(pl["review.key.blockAt"]);
+    const e = logtext.eventText({ code: "guidelines.review_expired", data: { projectId: "prj_1", setting: "exclude", until: "2026-12-01" } }, { ...c, projectName: () => "sklep" });
+    expect(e).toContain(pl["review.key.exclude"]);
   });
 });

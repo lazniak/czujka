@@ -8,7 +8,7 @@
 
 import { DEFAULT_SETTINGS, VERSION, type Settings } from "../../core/config.ts";
 import type { Finding, FindingStatus, Guidelines, IgnoreRule, NotificationRow, Priority, Project } from "../../core/types.ts";
-import type { BusEvents } from "../../core/bus.ts";
+import { scanPercent, type BusEvents, type ScanPhase } from "../../core/bus.ts";
 import { createUi } from "../index.ts";
 import {
   DAY,
@@ -151,7 +151,7 @@ export function createMockApp(opts: MockAppOptions = {}) {
         if (!f.sha256) f.sha256 = "9f2c4be1d07a83c55e0a1b7d2e6c9f30418d5a6b2c7e9f01a3b4c5d6e7f80912";
         if (!f.records) f.records = 1_000;
         logEvent("outbound", "info", "daemon", "outbound.get", { method: "GET", host: new URL(f.url).host, path: new URL(f.url).pathname, status: 200, bytes: total, ms: 3100, sourceId: f.sourceId });
-        emit("feed.finished", { feedId, outcome: "updated", records: f.records, added: 3, changed: 11, removed: 0, bytes: total, durationMs: 8200, touchedAdvisories: [] });
+        emit("feed.finished", { feedId, outcome: "updated", records: f.records, added: 3, changed: 11, removed: 0, bytes: total, durationMs: 8200, touchedAdvisories: [], touchedTruncated: false });
       }
     };
     later(300, tick);
@@ -179,7 +179,7 @@ export function createMockApp(opts: MockAppOptions = {}) {
       if (!f) return;
       f.firstSeen = Date.now();
       f.dueAt = Date.now() + 3 * DAY;
-      notify({ level: "alert", code: "finding.new_p1", projectId: f.projectId, findingId: f.id, params: { projectName: "analiza-danych", refId: f.refId, priority: "P1", kind: f.kind, ecosystem: "PyPI", package: "reqeusts", version: "2.28.1" } });
+      notify({ level: "alert", code: "finding.new_p1", projectId: f.projectId, findingId: f.id, params: { projectName: "data-lab", refId: f.refId, priority: "P1", kind: f.kind, ecosystem: "PyPI", package: "reqeusts", version: "2.28.1" } });
       emit("findings.changed", { projectId: f.projectId });
     });
   }
@@ -258,9 +258,9 @@ export function createMockApp(opts: MockAppOptions = {}) {
     "C:\\": [{ name: "Users", isRepo: false }, { name: "Program Files", isRepo: false }, { name: "Windows", isRepo: false }],
     "C:\\Users": [{ name: "demo", isRepo: false }],
     "C:\\Users\\demo": [{ name: "code", isRepo: false }, { name: "Documents", isRepo: false }, { name: "Downloads", isRepo: false }],
-    "C:\\Users\\demo\\code": [{ name: "api-platnosci", isRepo: true }, { name: "landing-2027", isRepo: true }, { name: "sklep-web", isRepo: true }, { name: "panel-admina", isRepo: true }, { name: "notatki", isRepo: false }],
-    "D:\\": [{ name: "projekty", isRepo: false }],
-    "D:\\projekty": [{ name: "analiza-danych", isRepo: true }, { name: "narzedzia-cli", isRepo: true }, { name: "aplikacja-mobilna", isRepo: true }],
+    "C:\\Users\\demo\\code": [{ name: "acme-payments-api", isRepo: true }, { name: "launch-site", isRepo: true }, { name: "acme-shop", isRepo: true }, { name: "panel-admina", isRepo: true }, { name: "notes", isRepo: false }],
+    "D:\\": [{ name: "projects", isRepo: false }],
+    "D:\\projects": [{ name: "data-lab", isRepo: true }, { name: "dev-tools-cli", isRepo: true }, { name: "mobile-app", isRepo: true }],
   };
 
   function fsDirs(path: string) {
@@ -366,7 +366,12 @@ export function createMockApp(opts: MockAppOptions = {}) {
     const p = project(decodeURIComponent(m[1]!));
     const t0 = Date.now();
     emit("scan.started", { projectId: p.id });
-    await sleep(workMs);
+    // the same phases as the engine (walk, files, match, store), a few steps each
+    const steps: Array<[ScanPhase, number, number | null]> = [["walk", 0, null], ["files", 0, 40], ["files", 20, 40], ["match", 0, 120], ["match", 60, 120], ["store", 0, 1]];
+    for (const [phase, done, total] of steps) {
+      emit("scan.progress", { projectId: p.id, phase, done, total, percent: scanPercent(phase, done, total) });
+      await sleep(workMs / steps.length);
+    }
     if ((state.components.get(p.id) ?? []).length === 0 && p.kind === "repo") {
       let id = 10_000 + state.ids.component++;
       state.components.set(p.id, [
@@ -377,6 +382,7 @@ export function createMockApp(opts: MockAppOptions = {}) {
     }
     p.lastScanAt = Date.now();
     p.lastScanStatus = "ok";
+    emit("scan.progress", { projectId: p.id, phase: "store", done: 1, total: 1, percent: 100 });
     const sum = scanSummary(state, p.id, Date.now() - t0);
     logEvent("scan", "info", "panel", "scan.finished", { projectId: p.id, status: sum.status, components: sum.components, newFindings: 0, fixedFindings: 0, durationMs: sum.durationMs });
     emit("scan.finished", { projectId: p.id, components: sum.components, newFindings: 0, fixedFindings: 0, status: "ok" });
@@ -446,7 +452,8 @@ export function createMockApp(opts: MockAppOptions = {}) {
     const q = (sp.get("q") ?? "").toLowerCase();
     const overdue = bool(sp.get("overdue"));
     const sort = sp.get("sort") ?? "priority";
-    let rows = state.findings.filter((f) => (!proj || f.projectId === proj) && (!status.length || status.includes(f.status)) && (!prio.length || prio.includes(f.priority)) && (!kind.length || kind.includes(f.kind)) && (!overdue || (f.status === "open" && f.dueAt !== null && f.dueAt < Date.now())) && (!q || `${f.refId} ${f.component?.name ?? ""} ${f.summary ?? ""}`.toLowerCase().includes(q)));
+    const fixReason = list(sp.get("fixReason"));
+    let rows = state.findings.filter((f) => (!proj || f.projectId === proj) && (!status.length || status.includes(f.status)) && (!fixReason.length || fixReason.includes(f.fixReason ?? "")) && (!prio.length || prio.includes(f.priority)) && (!kind.length || kind.includes(f.kind)) && (!overdue || (f.status === "open" && f.dueAt !== null && f.dueAt < Date.now())) && (!q || `${f.refId} ${f.component?.name ?? ""} ${f.summary ?? ""}`.toLowerCase().includes(q)));
     rows = [...rows].sort(sort === "due" ? (a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) : sort === "firstSeen" ? (a, b) => b.firstSeen - a.firstSeen : byUrgency);
     return json(paginate(rows, sp.get("limit"), sp.get("offset")));
   });
@@ -602,6 +609,24 @@ export function createMockApp(opts: MockAppOptions = {}) {
     const files = b.all ? state.cache.files : 5;
     state.cache = { ...state.cache, bytes: state.cache.bytes - freed, files: state.cache.files - files };
     return json({ removedFiles: files, freedBytes: freed });
+  });
+  on("GET", "/db/snapshots", () =>
+    json({
+      dir: "C:\\Users\\demo\\AppData\\Local\\HEXART\\Czujka\\data\\snapshots",
+      bytes: state.snapshots.reduce((n, s) => n + s.bytes, 0),
+      keep: 2,
+      maxBytes: 268_435_456,
+      maxAgeDays: 30,
+      items: state.snapshots.map((s, i) => ({ ...s, applicable: i === 0 })),
+    }),
+  );
+  on("POST", "/db/rollback", async (req) => {
+    const b = await body(req);
+    if (b.confirm !== true) throw new HttpError(400, "request.invalid", { field: "confirm", reason: "required" });
+    if (running.size > 0) throw new HttpError(409, "feeds.busy", {});
+    const s = state.snapshots.shift();
+    if (!s) throw new HttpError(409, "db.no_snapshot", {});
+    return json({ snapshotId: s.id, createdAt: s.createdAt, feeds: s.feeds, restoredRows: s.rows, advisories: Math.round(s.rows / 4), durationMs: 840 });
   });
   on("GET", "/sources", () => json({ items: SOURCES }));
   on("GET", "/events", (_r, url) => {

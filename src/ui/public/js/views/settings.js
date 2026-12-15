@@ -1,6 +1,6 @@
 // Settings: every key of Settings, autostart, language, theme, mode, session, and "About".
 
-import { h, s, mount } from "../lib/dom.js";
+import { h, mount } from "../lib/dom.js";
 import { t, LANGUAGES } from "../lib/i18n.js";
 import { api, ApiError, endSession } from "../lib/api.js";
 import * as store from "../lib/store.js";
@@ -196,8 +196,6 @@ function view(d, refresh) {
       h(
         "div",
         { class: "stack stack--sm" },
-        h("span", { class: "hx-label", text: t("about.madeBy") }),
-        s("svg", { class: "logo-hexart", viewBox: "0 0 2711.88 1039.02", role: "img", "aria-label": "HEXART" }, s("use", { href: "/img/ui.svg#hexart-logo" })),
         h("p", { class: "legal", text: t("about.legal") }),
       ),
     ),

@@ -150,17 +150,37 @@ function checkResult(r, L) {
           ),
         )
       : null,
+    lookalikeLine(q.ecosystem, r.lookalike),
     notesLine(r, L),
     h("p", null, link("#/packages/" + enc(q.ecosystem) + "/" + enc(q.name), t("pkg.openCard"))),
   );
 }
 
+/**
+ * Typosquatting hint (check_packages note name.lookalike): the name is very close to a well-known package and is not
+ * known itself. Informational: never a finding, never the gate.
+ * @param {string} eco @param {any} l LookalikeNote or null
+ */
+export function lookalikeLine(eco, l) {
+  if (!l) return null;
+  return h(
+    "div",
+    { class: "stack stack--sm" },
+    h("p", { class: "row row--wrap" }, chip(t("badge.lookalike"), { kind: "warn" }), h("span", { text: t("pkg.lookalike", { name: l.name }) })),
+    h("p", { class: "small muted" }, h("span", { text: tCode("lookalike.rule.", l.rule, { name: l.name }) + " " }), link("#/packages/" + enc(eco) + "/" + enc(l.name), t("pkg.lookalikeOpen", { name: l.name }))),
+  );
+}
+
 /** @param {any} r @param {string} L */
 function notesLine(r, L) {
-  const notes = (r.notes ?? []).map((/** @type {string} */ n) => {
-    const [code, arg] = n.split(":");
-    return tCode("note.", code ?? n, { name: arg ?? "" });
-  });
+  // a note may carry an argument after the first colon (a Maven name has colons of its own); the look-alike note has
+  // its own line above
+  const notes = (r.notes ?? [])
+    .filter((/** @type {string} */ n) => !(r.lookalike && n.startsWith("name.lookalike:")))
+    .map((/** @type {string} */ n) => {
+      const i = n.indexOf(":");
+      return tCode("note.", i < 0 ? n : n.slice(0, i), { name: i < 0 ? "" : n.slice(i + 1) });
+    });
   if (r.feedAgeMinutes !== null && r.feedAgeMinutes !== undefined) notes.push(t("pkg.feedAge", { n: r.feedAgeMinutes }));
   return notes.length ? h("ul", { class: "small muted stack stack--sm" }, notes.map((/** @type {string} */ n) => h("li", { text: n }))) : null;
 }

@@ -39,8 +39,35 @@ export function isAdvisoryRef(id: string): boolean {
 }
 
 /**
- * A reason an agent may store: at least AGENT_REASON_MIN characters after trimming, not one character or one word
- * repeated ("xxxxxxxxxxxxxxxxxxxxxx", "ok ok ok ok ok ok ok").
+ * Invisible characters: format characters (zero-width, bidi marks, soft hyphen, tags), controls other than tab and
+ * line ends, variation selectors, Hangul fillers and the combining grapheme joiner.
+ */
+const INVISIBLE = /[\p{Cf}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u034F\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+
+/** Smallest period of s (KMP prefix function): s is a repetition of its first p characters, maybe cut short. */
+function smallestPeriod(s: string): number {
+  const n = s.length;
+  if (n === 0) return 0;
+  const pi = new Array<number>(n).fill(0);
+  for (let i = 1; i < n; i++) {
+    let k = pi[i - 1]!;
+    while (k > 0 && s[i] !== s[k]) k = pi[k - 1]!;
+    if (s[i] === s[k]) k++;
+    pi[i] = k;
+  }
+  return n - pi[n - 1]!;
+}
+
+/** Least distinct words, distinct words of three or more letters or digits, and distinct letters or digits in a reason. */
+export const AGENT_REASON_MIN_WORDS = 3;
+export const AGENT_REASON_MIN_LONG_WORDS = 2;
+export const AGENT_REASON_MIN_CHARS = 6;
+
+/**
+ * A reason an agent may store (N-04, U-29): a sentence, not padding. No invisible characters (they pad the length
+ * without being read: zero-width, bidi, variation selectors); at least AGENT_REASON_MIN characters, at least AGENT_REASON_MIN_WORDS distinct words of which AGENT_REASON_MIN_LONG_WORDS
+ * have three or more letters or digits, at least AGENT_REASON_MIN_CHARS distinct letters or digits, and its words
+ * are not one short pattern repeated ("a b a b a b a b a b a", "abc def abc def abc def", "xxxxxxxxxxxxxxxxxxxxxx").
  */
 export function checkAgentReason(reason: unknown): string {
   const r = typeof reason === "string" ? reason.trim() : "";
@@ -48,15 +75,20 @@ export function checkAgentReason(reason: unknown): string {
     throw new CzujkaError("risk.reason_too_short", 400, { field: "reason", min: AGENT_REASON_MIN });
   };
   if (r.length < AGENT_REASON_MIN) fail();
-  const chars = new Set(r.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ""));
-  if (chars.size <= 1) fail();
-  const words = new Set(
-    r
-      .toLowerCase()
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter(Boolean),
-  );
-  if (words.size <= 1) fail();
+  // invisible characters pad the length without being read: never part of what the user said
+  if (INVISIBLE.test(r)) fail();
+  const lower = r.toLowerCase();
+  const chars = new Set(lower.replace(/[^\p{L}\p{N}]+/gu, ""));
+  if (chars.size < AGENT_REASON_MIN_CHARS) fail();
+  const words = lower.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const distinct = new Set(words);
+  if (distinct.size < AGENT_REASON_MIN_WORDS) fail();
+  if ([...distinct].filter((w) => [...w].length >= 3).length < AGENT_REASON_MIN_LONG_WORDS) fail();
+  // one pattern repeated: the word sequence (or the letters without spaces) has a period of at most half its length
+  const seq = words.join(" ");
+  if (smallestPeriod(seq) * 2 <= seq.length) fail();
+  const flat = words.join("");
+  if (smallestPeriod(flat) * 2 <= flat.length) fail();
   return r;
 }
 

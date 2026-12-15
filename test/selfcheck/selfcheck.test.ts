@@ -25,7 +25,7 @@ const NOW = Date.UTC(2026, 11, 2, 10, 0, 0);
 const TOKEN = "Zk3pQ9vX2mL7rT1yB8nC4hJ6wE0sD5aF_gUiOoP-qRs";
 
 function feed(over: Partial<FeedInfo>): FeedInfo {
-  return { id: "osv:npm", sourceId: "osv", label: "npm", enabled: true, enabledBy: "default", url: "https://x", status: "ok", records: 100, bytes: 1, sha256: null, lastAttemptAt: NOW - 60_000, lastSuccessAt: NOW - 60_000, lastChangedAt: null, nextDueAt: null, errorCode: null, errorDetail: null, intervalMinutes: 360, ...over };
+  return { id: "osv:npm", sourceId: "osv", label: "npm", enabled: true, enabledBy: "default", url: "https://x", status: "ok", records: 100, bytes: 1, sha256: null, lastAttemptAt: NOW - 60_000, lastSuccessAt: NOW - 60_000, lastChangedAt: null, nextDueAt: null, errorCode: null, errorDetail: null, intervalMinutes: 360, touchedTruncated: false, ...over };
 }
 
 const ALL_FEEDS = [feed({}), feed({ id: "osv:Maven", label: "Maven" }), feed({ id: "osv:PyPI", label: "PyPI" }), feed({ id: "kev", sourceId: "kev", label: "KEV" })];

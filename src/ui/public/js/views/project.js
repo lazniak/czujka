@@ -7,20 +7,22 @@ import { api, enc, ApiError } from "../lib/api.js";
 import * as store from "../lib/store.js";
 import { btn, busy, light, countChip, liveSection, emptyState, sectionHead, pageHead, dialog, confirmDialog, field, select, switchField, radioCards, toast, errorText, errorBox, progress, table, pager, chip, dl } from "../lib/ui.js";
 import { describeDue, fmtRelative, fmtDate, fmtNumber, fmtDuration } from "../lib/format.js";
-import { validateGuidelines, untilProblem, MAX_IGNORE_DAYS, incompleteScan, isStale, effectiveLight, scanWarnText } from "../lib/data.js";
+import { validateGuidelines, untilProblem, MAX_IGNORE_DAYS, incompleteScan, isStale, effectiveLight, scanWarnText, REVIEWED, DEFAULT_REVIEW_DAYS, localDay, addDaysTo, loosensGate, withFreshReview, withoutLoosening } from "../lib/data.js";
 import { groupFindings, dueBucket, fetchAllPages, checkQueries } from "../lib/groups.js";
 import { findingWhat, componentLabel, dueText } from "../lib/sentences.js";
 import { safeVersions } from "../lib/check.js";
-import { groupCard, applySafeVersions, projectTitle, statusLabel, EXPOSURE_OPTS, CRITICALITY_OPTS } from "./parts.js";
+import { groupCard, findingCard, applySafeVersions, projectTitle, statusLabel, EXPOSURE_OPTS, CRITICALITY_OPTS } from "./parts.js";
 import { prioBadge, kevChip, malChip, link } from "../lib/ui.js";
 
 /** Ceiling of findings read for one project (pages of 200). */
 const MAX_FINDINGS = 3000;
+/** Findings closed as "withdrawn by source" shown in a project (newest first). */
+const MAX_WITHDRAWN = 50;
 
 const PRIOS = /** @type {const} */ (["P1", "P2", "P3", "P4"]);
 /** Warnings of the last scan started in this tab, per project (the status route does not return them yet). */
 const lastWarnings = new Map();
-const GL_KEYS = ["note", "minSeverity", "relaxDevDependencies", "blockAt", "ecosystems", "exclude", "ignores", "disabledRules"];
+const GL_KEYS = ["note", "minSeverity", "relaxDevDependencies", "blockAt", "ecosystems", "exclude", "ignores", "disabledRules", "gateExemptEcosystems", "reviewBy"];
 
 /** @param {import("../app.js").ViewCtx} ctx */
 export async function render(ctx) {
@@ -32,11 +34,13 @@ export async function render(ctx) {
   mount(ctx.el, root);
 
   const load = async () => {
-    const [st, fs] = await Promise.all([
+    const [st, fs, wd] = await Promise.all([
       api.get("/projects/" + enc(id), undefined, ctx.signal),
       fetchAllPages((offset, limit) => api.get("/findings", { project: id, status: "open,acknowledged,ignored", sort: "priority", limit, offset }, ctx.signal), { max: MAX_FINDINGS }),
+      // closed because the source withdrew the advisory: shown apart, nothing to do in the project
+      api.get("/findings", { project: id, status: "fixed", fixReason: "advisory.withdrawn", sort: "firstSeen", limit: MAX_WITHDRAWN }, ctx.signal).catch(() => null),
     ]);
-    return { st, findings: fs.items, total: fs.total, capped: fs.capped };
+    return { st, findings: fs.items, total: fs.total, capped: fs.capped, withdrawn: Array.isArray(wd?.items) ? wd.items : [] };
   };
 
   /** @type {{ refresh: () => void }} */
@@ -63,9 +67,28 @@ export async function render(ctx) {
     }
   }
 
+  /** Bar and step text of the scan shown now (scan.progress moves them). */
+  let scanBar = /** @type {ReturnType<typeof progress> | null} */ (null);
+  let scanStep = /** @type {HTMLElement | null} */ (null);
+
   function showScan() {
     const p = progress({ label: t("project.scanning") });
-    mount(scanBox, h("div", { class: "progress-line" }, h("div", { class: "progress-line__text" }, h("span", { text: t("project.scanning") }), h("span", { class: "subtle", text: t("project.scanningHint") })), p.el));
+    scanBar = p;
+    scanStep = h("span", { class: "subtle", text: t("project.scanningHint") });
+    mount(scanBox, h("div", { class: "progress-line" }, h("div", { class: "progress-line__text" }, h("span", { text: t("project.scanning") }), scanStep), p.el));
+  }
+
+  /** @param {any} d scan.progress: { phase, done, total, percent } */
+  function showProgress(d) {
+    if (!scanBar || !scanBox.isConnected || !scanBox.firstChild) showScan();
+    const percent = Number(d?.percent);
+    if (Number.isFinite(percent)) scanBar?.set(Math.max(0, Math.min(100, percent)), 100);
+    const phase = ["walk", "files", "match", "store"].includes(d?.phase) ? d.phase : null;
+    if (scanStep && phase) {
+      const L = lang();
+      const step = t("project.scanPhase." + phase, { done: fmtNumber(Number(d.done) || 0, L), total: fmtNumber(Number(d.total) || 0, L) });
+      scanStep.textContent = Number.isFinite(percent) ? t("project.scanPercent", { step, percent: Math.round(percent) }) : step;
+    }
   }
 
   live = liveSection(
@@ -87,8 +110,13 @@ export async function render(ctx) {
       if (name === "scan.started" && !scanning) {
         scanning = true;
         showScan();
+      } else if (name === "scan.progress") {
+        scanning = true;
+        showProgress(data);
       } else if (name === "scan.finished") {
         scanning = false;
+        scanBar = null;
+        scanStep = null;
         mount(scanBox);
         refresh();
       } else if (name === "project.changed" && data?.change === "deleted") {
@@ -105,7 +133,7 @@ export async function render(ctx) {
 }
 
 /**
- * @param {{ st: any, findings: any[], total: number, capped: boolean }} d
+ * @param {{ st: any, findings: any[], total: number, capped: boolean, withdrawn?: any[] }} d
  * @param {import("../app.js").ViewCtx} ctx
  * @param {{ refresh: () => void, scan: (opts?: { confirmVanished?: boolean }) => Promise<void>, scanBox: HTMLElement, target: number | null, scanning: boolean }} o
  */
@@ -118,8 +146,12 @@ function view(d, ctx, o) {
   const scanState = incompleteScan(st);
   const stale = isStale(st);
   // An incomplete or failed scan never shows the green light: what was not read may hide anything. Files changed
-  // after the last scan are not checked yet either.
-  const lightKind = effectiveLight(st);
+  // after the last scan are not checked yet either, and a registered project around or inside that closes the
+  // gate closes it here too (st.gate, the same composite gate the agent's scan_project answers).
+  const composite = st.gate ?? null;
+  const relatedCloses = !!composite && composite.blocked && !st.blocked;
+  const own = effectiveLight(st);
+  const lightKind = relatedCloses && own === "ok" ? "warn" : own;
   const scanBtn = btn(t("project.scan"), { icon: "i-refresh" });
   scanBtn.addEventListener("click", () => o.scan());
   if (o.scanning) scanBtn.disabled = true;
@@ -148,7 +180,9 @@ function view(d, ctx, o) {
     h("span", { class: "small subtle", text: p.lastScanAt ? t("project.scanned", { when: fmtRelative(p.lastScanAt, now, L) }) : t("project.neverScanned") }),
   );
 
-  const blockAt = p.guidelines?.blockAt ?? "P1";
+  // a blockAt "never" past its review date no longer counts: the gate is back at P1 (src/engine/review.ts)
+  const expiredKeys = new Set((st.reviews ?? []).filter((r) => r.expired).map((r) => r.key));
+  const blockAt = expiredKeys.has("blockAt") ? "P1" : (p.guidelines?.blockAt ?? "P1");
   const gate = scanState
     ? incompleteGate(scanState, st.lastScanWarnings ?? p.lastScanWarnings ?? lastWarnings.get(p.id) ?? null, p, o, stale)
     : stale
@@ -158,12 +192,14 @@ function view(d, ctx, o) {
           { class: "stack stack--sm" },
           h(
             "div",
-            { class: ["gate", st.blocked ? "gate--block" : "gate--pass"], role: "status" },
-            shape(st.blocked ? "alert" : "ok"),
-            h("span", { class: "gate__text" }, h("strong", { text: st.blocked ? t("gate.blocked") : t("gate.pass") }), " ", h("span", { class: "muted", text: blockAt === "never" ? t("gate.never") : t("gate.rule", { prio: blockAt }) })),
+            { class: ["gate", st.blocked || relatedCloses ? "gate--block" : "gate--pass"], role: "status" },
+            shape(st.blocked || relatedCloses ? "alert" : "ok"),
+            h("span", { class: "gate__text" }, h("strong", { text: st.blocked ? t("gate.blocked") : relatedCloses ? t("gate.related.blocked") : t("gate.pass") }), " ", h("span", { class: "muted", text: blockAt === "never" ? t("gate.never") : t("gate.rule", { prio: blockAt }) })),
           ),
           exemptNote(p),
         );
+  const around = relatedBox(composite);
+  const reviews = reviewsBox(p, st, o, now);
 
   const active = findings.filter((f) => f.status === "open" || f.status === "acknowledged");
   const ignored = findings.filter((f) => f.status === "ignored");
@@ -185,9 +221,12 @@ function view(d, ctx, o) {
     ignored.length
       ? fold(t("project.ignored", { n: ignored.length }), grouped ? groupFindings(ignored).map((g) => groupCard(g, { now, onChanged: o.refresh, targetId: o.target })) : [flatTable(ignored, now, o, ctx)], ignored.some((f) => f.id === o.target))
       : null,
+    d.withdrawn?.length
+      ? fold(t("project.withdrawn", { n: d.withdrawn.length }), d.withdrawn.map((f) => findingCard(f, { now, actions: false, target: f.id === o.target })), d.withdrawn.some((f) => f.id === o.target))
+      : null,
   );
 
-  const out = [head, facts, gate, o.scanBox, findingsSection];
+  const out = [head, facts, gate, around, reviews, o.scanBox, findingsSection].filter(Boolean);
   if (expert) out.push(expertSections(p, ctx, o.refresh));
   return out;
 }
@@ -212,6 +251,7 @@ const SKIPPABLE = new Set([
   "manifest.partial",
   "manifest.include_missing",
   "file.too_large",
+  "config.too_large",
   "rule.crashed",
 ]);
 /** Warning codes answered on the Sources page. */
@@ -272,10 +312,103 @@ function staleGate(st, blockAt, p, o) {
   );
 }
 
-/** One line under the gate that names the ecosystems a person exempted from it. Never silent. @param {any} p */
+/**
+ * One line under the gate that names the ecosystems a person exempted from it. Never silent. An exemption past its
+ * review date no longer counts, so it is not named here (the exceptions box lists it as expired). @param {any} p
+ */
 function exemptNote(p) {
   const list = Array.isArray(p.guidelines?.gateExemptEcosystems) ? p.guidelines.gateExemptEcosystems : [];
+  const until = p.guidelines?.reviewBy?.gateExemptEcosystems;
+  if (typeof until !== "string" || until < localDay(Date.now())) return null;
   return list.length ? h("p", { class: "small", role: "note" }, shape("warn"), " ", t("gate.exempt.note", { list: list.join(", ") })) : null;
+}
+
+/**
+ * T-01, U-01: registered projects around and inside this one, blocked and stale ones first. Their gates close this
+ * one too, as they do for the agent's scan_project and for czujka scan.
+ * @param {any} composite GET /projects/:id gate
+ */
+function relatedBox(composite) {
+  const list = Array.isArray(composite?.related) ? composite.related : [];
+  if (!list.length) return null;
+  const more = Math.max(0, Number(composite.relatedTotal ?? list.length) - list.length);
+  return h(
+    "section",
+    { class: "section", "aria-labelledby": "rel-title" },
+    sectionHead(t("gate.related.title"), [], "rel-title"),
+    h("p", { class: "small muted", text: t("gate.related.help") }),
+    table({
+      caption: t("gate.related.title"),
+      columns: [
+        { label: t("gate.related.project"), render: (r) => link("#/projects/" + enc(r.id), r.name) },
+        { label: t("gate.related.relation"), render: (r) => t(r.relation === "inside" ? "gate.related.inside" : "gate.related.contains") },
+        { label: t("gate.related.path"), cls: "col-id", render: (r) => h("span", { class: "mono small", text: r.path ?? "" }) },
+        {
+          label: t("gate.related.state"),
+          render: (r) => (r.stale ? chip(t("gate.related.stale"), { kind: "warn" }) : r.blocked ? chip(t("gate.related.closed"), { kind: "mal", title: (r.blockReasons ?? []).join(", ") }) : chip(t("gate.related.passes"), { kind: "ok" })),
+        },
+      ],
+      rows: list,
+    }),
+    more ? h("p", { class: "small subtle", text: t("gate.related.more", { n: more }) }) : null,
+  );
+}
+
+/**
+ * Exceptions that loosen the gate, each with its review date (Guidelines.reviewBy). Past the date the setting no
+ * longer loosens the gate (fail closed) until a person renews it here or removes it. Agents cannot renew.
+ * @param {any} p @param {any} st @param {{ scan: () => void }} o @param {number} now
+ */
+function reviewsBox(p, st, o, now) {
+  const items = Array.isArray(st.reviews) ? st.reviews : [];
+  if (!items.length) return null;
+  const g = p.guidelines ?? {};
+  const value = (/** @type {string} */ key) => {
+    if (key === "blockAt") return t("gl.blockAt.never");
+    if (key === "minSeverity") return t("gl.minSeverity.from", { sev: t("sev." + g.minSeverity) });
+    const list = Array.isArray(g[key]) ? g[key] : [];
+    return list.slice(0, 5).join(", ") + (list.length > 5 ? " " + t("review.more", { n: list.length - 5 }) : "");
+  };
+  const renewTo = addDaysTo(localDay(now), DEFAULT_REVIEW_DAYS);
+  return h(
+    "section",
+    { class: "section", "aria-labelledby": "rev-title" },
+    sectionHead(t("review.title"), [], "rev-title"),
+    h("p", { class: "small muted", text: t("review.help") }),
+    table({
+      caption: t("review.title"),
+      columns: [
+        { label: t("review.setting"), render: (r) => h("span", { text: t("review.key." + r.key) }) },
+        { label: t("review.value"), render: (r) => h("span", { class: r.key === "exclude" || r.key === "disabledRules" ? "mono small" : "small", text: value(r.key) }) },
+        { label: t("review.until"), render: (r) => (r.until ? fmtDate(r.until, lang()) : t("review.noDate")) },
+        { label: t("review.state"), render: (r) => (r.expired ? chip(t("review.expired"), { kind: "warn", title: t("review.expired.title") }) : chip(t("review.active"), { kind: "ok" })) },
+        {
+          label: t("review.actions"),
+          render: (r) =>
+            h(
+              "div",
+              { class: "row row--wrap" },
+              btn(t("review.renew"), { variant: r.expired ? "secondary" : "ghost", size: "sm", attrs: { title: t("review.renew.title", { date: renewTo }) }, onClick: () => renewReview(p, r.key, renewTo, o) }),
+              btn(t("review.remove"), { variant: "ghost", size: "sm", onClick: () => removeLoosening(p, r.key, o) }),
+            ),
+        },
+      ],
+      rows: items,
+    }),
+  );
+}
+
+/** A person renews one exception to date. @param {any} p @param {string} key @param {string} date @param {{ scan: () => void }} o */
+async function renewReview(p, key, date, o) {
+  const g = p.guidelines ?? {};
+  await saveGuidelines(p, { ...g, reviewBy: { ...(g.reviewBy ?? {}), [key]: date } }, t("review.renewed", { setting: t("review.key." + key), date }), o);
+}
+
+/** A person removes one exception: the gate is strict again for it. @param {any} p @param {string} key @param {{ scan: () => void }} o */
+async function removeLoosening(p, key, o) {
+  const ok = await confirmDialog({ title: t("review.remove.title", { setting: t("review.key." + key) }), text: t("review.remove.text"), confirm: t("review.remove.confirm") });
+  if (!ok) return;
+  await saveGuidelines(p, withoutLoosening(p.guidelines ?? {}, key), t("review.removed", { setting: t("review.key." + key) }), o);
 }
 
 /**
@@ -314,7 +447,8 @@ async function exemptEcosystem(p, ecosystem, o) {
   if (!ok) return;
   const g = p.guidelines ?? {};
   const list = [...new Set([...(g.gateExemptEcosystems ?? []), ecosystem])];
-  await saveGuidelines(p, { ...g, gateExemptEcosystems: list }, t("gate.exempt.saved", { ecosystem }), o);
+  // a new decision: an exemption whose review date passed gets a fresh one, a running date stays
+  await saveGuidelines(p, withFreshReview({ ...g, gateExemptEcosystems: list }, "gateExemptEcosystems", Date.now()), t("gate.exempt.saved", { ecosystem }), o);
 }
 
 /** @param {any} p @param {string} file @param {{ scan: () => void }} o */
@@ -323,7 +457,7 @@ async function skipFile(p, file, o) {
   if (!ok) return;
   const g = p.guidelines ?? {};
   const list = [...new Set([...(g.exclude ?? []), file])];
-  await saveGuidelines(p, { ...g, exclude: list }, t("gate.skipFile.saved", { file }), o);
+  await saveGuidelines(p, withFreshReview({ ...g, exclude: list }, "exclude", Date.now()), t("gate.skipFile.saved", { file }), o);
 }
 
 /** Saves guidelines and scans again, so the gate shows the new state. @param {any} p @param {any} guidelines @param {string} done @param {{ scan: () => void }} o */
@@ -451,6 +585,16 @@ function guidelinesDialog(p, onSaved) {
   exclude.value = (g.exclude ?? []).join("\n");
   const exempt = /** @type {HTMLTextAreaElement} */ (h("textarea", { class: "hx-textarea mono", rows: "2", spellcheck: "false" }));
   exempt.value = (g.gateExemptEcosystems ?? []).join("\n");
+  // Review dates of the settings that loosen the gate: empty keeps the stored date, or gives DEFAULT_REVIEW_DAYS.
+  const today = localDay(Date.now());
+  /** @type {Record<string, HTMLInputElement>} */
+  const dates = {};
+  for (const key of ["blockAt", "minSeverity", "exclude", "gateExemptEcosystems"]) {
+    const input = /** @type {HTMLInputElement} */ (h("input", { class: "hx-input", type: "date", min: addDaysTo(today, 1), max: addDaysTo(today, MAX_IGNORE_DAYS), "aria-label": t("gl.review.label", { setting: t("review.key." + key) }) }));
+    input.value = typeof g.reviewBy?.[key] === "string" ? g.reviewBy[key] : "";
+    dates[key] = input;
+  }
+  const dateField = (/** @type {string} */ key) => field({ label: t("gl.review.label", { setting: t("review.key." + key) }), control: dates[key], help: t("gl.review.help", { days: DEFAULT_REVIEW_DAYS }) });
   const errBox = h("div", { role: "alert" });
   const save = btn(t("action.save"), { icon: "hx-i-check" });
   const dlg = dialog({
@@ -463,16 +607,28 @@ function guidelinesDialog(p, onSaved) {
       radioCards("gl-exposure", EXPOSURE_OPTS(), exposure, (v) => (exposure = v), t("add.exposure")),
       radioCards("gl-criticality", CRITICALITY_OPTS(), criticality, (v) => (criticality = v), t("add.criticality")),
       h("div", { class: "form-grid form-grid--wide" }, field({ label: t("gl.blockAt"), control: blockAt, help: t("gl.blockAt.help") }), field({ label: t("gl.minSeverity"), control: minSev, help: t("gl.minSeverity.help") })),
+      h("div", { class: "form-grid form-grid--wide" }, dateField("blockAt"), dateField("minSeverity")),
       switchField(t("gl.relax"), relax, (v) => (relax = v), t("gl.relax.help")),
       field({ label: t("gl.note"), control: note, help: t("gl.note.help") }),
       field({ label: t("gl.exclude"), control: exclude, help: t("gl.exclude.help") }),
+      dateField("exclude"),
       field({ label: t("gl.exempt"), control: exempt, help: t("gl.exempt.help") }),
+      dateField("gateExemptEcosystems"),
       errBox,
     ),
     foot: [btn(t("action.cancel"), { variant: "ghost", onClick: () => dlg.close() }), save],
   });
   save.addEventListener("click", () => {
     const next = { ...g, note: note.value.trim() || undefined, blockAt: blockAt.value, relaxDevDependencies: relax, minSeverity: minSev.value || undefined, exclude: exclude.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean), gateExemptEcosystems: exempt.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean) };
+    /** @type {Record<string, string>} */
+    const reviewBy = {};
+    for (const key of REVIEWED) {
+      if (!loosensGate(next, key)) continue;
+      const v = dates[key]?.value || (typeof g.reviewBy?.[key] === "string" ? g.reviewBy[key] : "");
+      if (v) reviewBy[key] = v;
+    }
+    if (Object.keys(reviewBy).length) next.reviewBy = reviewBy;
+    else delete next.reviewBy;
     const problems = validateGuidelines(next, Date.now());
     if (problems.length) return mount(errBox, h("ul", { class: "errors" }, problems.map((x) => h("li", { text: t(x.code, x.params) }))));
     busy(save, async () => {

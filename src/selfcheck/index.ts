@@ -26,6 +26,8 @@ export interface SelfCheckOptions {
   checks?: readonly CheckDef[];
   packageJson?: CheckContext["packageJson"];
   firstDelayMs?: number;
+  /** Timer functions (tests). */
+  timers?: TimerApi;
 }
 
 export const SETTING_KEY = "selfcheck.last";
@@ -53,6 +55,58 @@ async function runOne(def: CheckDef, ctx: CheckContext): Promise<SelfCheckItem> 
   }
 }
 
+/** Largest delay setTimeout takes (signed 32-bit ms, about 24.8 days); a longer one fires at once (U-29). */
+export const MAX_TIMER_MS = 2_147_483_647;
+/** Longest self-check interval the scheduler honours: ten years (anything longer, or not finite, is cut to it). */
+export const MAX_INTERVAL_HOURS = 24 * 365 * 10;
+
+export interface TimerApi {
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(t: unknown): void;
+}
+
+const REAL_TIMERS: TimerApi = {
+  setTimeout: (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    (t as { unref?: () => void }).unref?.();
+    return t;
+  },
+  clearTimeout: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * U-29: a timer for any delay. setTimeout overflows above MAX_TIMER_MS (a 600-hour interval fired every
+ * millisecond), so a long delay is a chain of shorter timers. Returns a cancel function.
+ */
+export function longTimeout(fn: () => void, ms: number, api: TimerApi = REAL_TIMERS): () => void {
+  let left = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  let handle: unknown = null;
+  let cancelled = false;
+  const step = () => {
+    if (cancelled) return;
+    if (left <= MAX_TIMER_MS) {
+      handle = api.setTimeout(() => {
+        if (!cancelled) fn();
+      }, left);
+      return;
+    }
+    left -= MAX_TIMER_MS;
+    handle = api.setTimeout(step, MAX_TIMER_MS);
+  };
+  step();
+  return () => {
+    cancelled = true;
+    if (handle !== null) api.clearTimeout(handle);
+  };
+}
+
+/** Interval between self-checks in ms from the setting: at least 1 hour, at most MAX_INTERVAL_HOURS. */
+export function intervalMs(everyHours: unknown): number {
+  const h = Number(everyHours);
+  const hours = Number.isFinite(h) && h > 0 ? h : 24;
+  return Math.min(MAX_INTERVAL_HOURS, Math.max(1, hours)) * 3_600_000;
+}
+
 export function createSelfCheck(modules: Modules, opts: SelfCheckOptions = {}): SelfCheckModule {
   const core = modules.core;
   const env = opts.env ?? defaultEnv();
@@ -71,8 +125,9 @@ export function createSelfCheck(modules: Modules, opts: SelfCheckOptions = {}): 
   };
   const checks = opts.checks ?? CHECKS;
   let inflight: Promise<SelfCheckReport> | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let cancelTimer: (() => void) | null = null;
   let running = false;
+  const timers = opts.timers ?? REAL_TIMERS;
 
   async function doRun(): Promise<SelfCheckReport> {
     const items: SelfCheckItem[] = [];
@@ -92,16 +147,14 @@ export function createSelfCheck(modules: Modules, opts: SelfCheckOptions = {}): 
 
   const schedule = (ms: number) => {
     if (!running) return;
-    timer = setTimeout(async () => {
+    cancelTimer = longTimeout(async () => {
       try {
         await module.run();
       } catch {
         // run() reports through the bus and the log
       }
-      const hours = Math.max(1, Number(core.setting("selfcheck.everyHours")) || 24);
-      schedule(hours * 3_600_000);
-    }, ms);
-    (timer as { unref?: () => void }).unref?.();
+      schedule(intervalMs(core.setting("selfcheck.everyHours")));
+    }, ms, timers);
   };
 
   const module: SelfCheckModule = {
@@ -119,8 +172,8 @@ export function createSelfCheck(modules: Modules, opts: SelfCheckOptions = {}): 
     },
     stopScheduler() {
       running = false;
-      if (timer) clearTimeout(timer);
-      timer = null;
+      cancelTimer?.();
+      cancelTimer = null;
     },
   };
   return module;

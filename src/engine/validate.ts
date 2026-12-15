@@ -4,6 +4,7 @@ import { LIMITS } from "../core/config.ts";
 import { resolveEcosystem } from "../core/ecosystems.ts";
 import type { ProjectInput } from "../core/contracts.ts";
 import { CzujkaError, type Criticality, type Exposure, type Guidelines, type IgnoreRule, type ProjectKind } from "../core/types.ts";
+import { REVIEWED } from "./review.ts";
 import { addDays, isIsoDate, isPriority, isSeverity } from "./util.ts";
 
 const fail = (code: string, field: string, extra: Record<string, unknown> = {}): never => {
@@ -96,7 +97,7 @@ export function validateIgnore(
   return rule;
 }
 
-const GUIDELINE_KEYS = ["note", "minSeverity", "relaxDevDependencies", "blockAt", "ecosystems", "exclude", "ignores", "disabledRules", "gateExemptEcosystems"] as const;
+const GUIDELINE_KEYS = ["note", "minSeverity", "relaxDevDependencies", "blockAt", "ecosystems", "exclude", "ignores", "disabledRules", "gateExemptEcosystems", "reviewBy"] as const;
 
 export function validateGuidelines(
   raw: unknown,
@@ -153,6 +154,21 @@ export function validateGuidelines(
     });
     // known ecosystems under their canonical id, unknown ones (the reason this field exists) as written
     g.gateExemptEcosystems = [...new Set(list.map((e) => resolveEcosystem(e)?.id ?? e))];
+  }
+  if (raw.reviewBy !== undefined && raw.reviewBy !== null) {
+    // Shape only: whether a date may be set (a person, after today, at most 180 days; an agent never later) is
+    // decided against the stored guidelines (review.ts withReviewDates).
+    if (!isObj(raw.reviewBy)) fail("validation.type", `${field}.reviewBy`, { expected: "object" });
+    const rb = raw.reviewBy as Record<string, unknown>;
+    onlyKeys(rb, REVIEWED, `${field}.reviewBy`);
+    const out: NonNullable<Guidelines["reviewBy"]> = {};
+    for (const k of REVIEWED) {
+      const v = rb[k];
+      if (v === undefined || v === null || v === "") continue;
+      if (!isIsoDate(v)) fail("review.until_invalid", `${field}.reviewBy.${k}`);
+      out[k] = v as string;
+    }
+    if (Object.keys(out).length) g.reviewBy = out;
   }
   if (raw.ignores !== undefined && raw.ignores !== null) {
     if (!Array.isArray(raw.ignores)) fail("validation.type", `${field}.ignores`, { expected: "array" });

@@ -177,7 +177,7 @@ describe("EPSS reaches the index", () => {
     addEpss(h.db, "CVE-2026-4242", 0.93, { refresh: false }); // a bulk import writes no triggers
     expect(h.engine.searchAdvisories({ epssMin: 0.5 }).total).toBe(0);
     h.engine.start();
-    h.bus.emit("feed.finished", { feedId: "epss", outcome: "updated", records: 1, added: 1, changed: 0, removed: 0, bytes: 1, durationMs: 1, touchedAdvisories: [] });
+    h.bus.emit("feed.finished", { feedId: "epss", outcome: "updated", records: 1, added: 1, changed: 0, removed: 0, bytes: 1, durationMs: 1, touchedAdvisories: [], touchedTruncated: false });
     const until = Date.now() + 3000;
     while (Date.now() < until && h.engine.searchAdvisories({ epssMin: 0.5 }).total === 0) await Bun.sleep(10);
     expect(h.engine.searchAdvisories({ epssMin: 0.5 }).total).toBe(1);
@@ -194,7 +194,7 @@ describe("background rematch after a feed update", () => {
     expect(h.engine.listFindings({ projectId: p.id }).total).toBe(0);
     h.engine.start();
     for (let i = 0; i < 300; i += 7) addAdvisory(h.db, { id: `GHSA-new${i}-aaaa-bbbb`, name: `p${i}`, ranges: range("0", "2.0.0"), severity: "high" });
-    h.bus.emit("feed.finished", { feedId: "osv:npm", outcome: "updated", records: 1, added: 1, changed: 0, removed: 0, bytes: 1, durationMs: 1, touchedAdvisories: [] });
+    h.bus.emit("feed.finished", { feedId: "osv:npm", outcome: "updated", records: 1, added: 1, changed: 0, removed: 0, bytes: 1, durationMs: 1, touchedAdvisories: [], touchedTruncated: false });
     const until = Date.now() + 6000;
     while (Date.now() < until && h.engine.listFindings({ projectId: p.id }).total === 0) await Bun.sleep(25);
     // allow the rematch to finish its last project

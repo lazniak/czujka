@@ -83,5 +83,10 @@ export const LIMITS = {
   maxDropRatio: 0.3,
   /** Accepted-risk rules may run at most this long. */
   maxIgnoreDays: 180,
+  /**
+   * Review date given to a setting that loosens the gate (Guidelines.reviewBy) when a person sets it without one,
+   * and to every such setting found without a date when the review dates were introduced. At most maxIgnoreDays.
+   */
+  defaultReviewDays: 90,
   outboundTimeoutMs: 120_000,
 } as const;

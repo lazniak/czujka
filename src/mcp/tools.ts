@@ -5,9 +5,10 @@ import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, parse as parsePath, relative } from "node:path";
 import { resolveLocalPath } from "../core/localpath.ts";
-import { logEvent } from "../core/db.ts";
 import { LIMITS, VERSION } from "../core/config.ts";
 import { originOf, worktreeMain } from "./gitlink.ts";
+import { logEvent } from "../core/db.ts";
+import { fingerprint, makeReader } from "../scan/walk.ts";
 import type { Modules, ScanSummary } from "../core/contracts.ts";
 import type { ConfigRuleInfo, Criticality, Exposure, OsvRange, Project, ScanWarning } from "../core/types.ts";
 import { ECOSYSTEMS, resolveEcosystem } from "../core/ecosystems.ts";
@@ -15,9 +16,12 @@ import { CzujkaError, type Finding, type FindingKind, type FindingStatus, type G
 import { checkUntil, validateGuidelines } from "../http/validate.ts";
 import { INCOMPLETE_WARNING_CODES } from "../scan/incomplete.ts";
 import { DATA_MISSING_CODES as ENGINE_DATA_MISSING_CODES } from "../engine/gate.ts";
+import { agentMade, composeGate, enclosingProjects as enclosingOf, isInside, NESTED_RESCAN_MAX, nestedProjects as nestedOf, pruneGone as pruneGoneIn, RELATED_SHOWN, scanComposite } from "../engine/composite.ts";
+import { effectiveGuidelines, loosens, reviewDate, REVIEWED } from "../engine/review.ts";
+import { localDate } from "../engine/util.ts";
 import type { JsonSchema } from "./jsonschema.ts";
 import { isUnreadableRange } from "../feeds/osv-parse.ts";
-import { ageText, cleanShort, httpsOnly, isKnownIdShape, isoDate, REMOVED, shapeAbsPath, shapeCvss, shapeActor, shapeAgentText, shapeAgentToken, shapeEcosystem, shapeGlob, shapeId, shapeIds, shapeLabel, shapeNameData, shapeNameText, shapePath, shapeToken, shapeVersion, isShortToken, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrapUntrusted } from "./text.ts";
+import { ageText, cleanShort, httpsOnly, isKnownIdShape, otherLinks, isoDate, REMOVED, shapeAbsPath, shapeCvss, shapeCveState, shapeActor, shapeAgentText, shapeAgentToken, shapeEcosystem, shapeGlob, shapeId, shapeIds, shapeLabel, shapeNameData, shapeNameText, shapePath, shapeToken, shapeVersion, isShortToken, UNTRUSTED_CLOSE, UNTRUSTED_OPEN, wrapUntrusted } from "./text.ts";
 import { componentText, dataAge, findingLine, findingView, packageView, passesMinSeverity, SEVERITY_RANK } from "./views.ts";
 
 /** A mistake the model can fix: returned as isError with a hint, never as a protocol error. code: stable error code. */
@@ -126,7 +130,7 @@ function localReal(p: string, what: "folder" | "file"): string {
     return resolveLocalPath(p);
   } catch (e) {
     if (e instanceof CzujkaError) {
-      if (e.code === "path.not_found") throw new UsageError(what === "folder" ? `Folder not found: ${shapeAbsPath(p)}. Check the path and pass the repository root.` : `File not found: ${shapeAbsPath(p)}.`);
+      if (e.code === "path.not_found") throw new UsageError(what === "folder" ? `Folder not found: ${shapeAbsPath(p)}. Check the path and pass the repository root.` : `File not found: ${shapeAbsPath(p)}.`, what === "folder" ? "project.path_not_found" : "tool.usage");
       if (e.code === "path.not_absolute") throw new UsageError(`"path" must be an absolute ${what} path, got ${wrapUntrusted(p, 200) ?? REMOVED}. Pass the repository root, e.g. the current working directory.`);
       throw new UsageError(`Refusing ${shapeAbsPath(p)}: only paths on a local disk are accepted (no network shares, device names or streams).`);
     }
@@ -149,45 +153,37 @@ function realHome(): string {
  */
 function resolveFolder(p: string): string {
   const real = localReal(p, "folder");
-  if (!statSync(real).isDirectory()) throw new UsageError(`Not a folder: ${shapeAbsPath(real)}. Pass the repository root folder, not a file.`);
+  requireFolder(real);
   const home = realHome();
   if (parsePath(real).root === real || relative(home, real) === "") throw new UsageError(`Refusing to scan ${shapeAbsPath(real)}: a drive root or the whole home folder is not a project. Pass the repository folder.`, "project.path_forbidden");
   if (isInside(real, home)) throw new UsageError(`Refusing to scan ${shapeAbsPath(real)}: it holds the user's home folder, which is not a project. Pass the repository folder.`, "project.path_contains_home");
   return real;
 }
 
-/** True when child lies strictly inside parent (both real paths). */
-function isInside(parent: string, child: string): boolean {
-  const rel = relative(parent, child);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+/**
+ * The folder is a folder. S-13: it may vanish between the path check and this call (a swapped or deleted project
+ * folder): that is "Folder not found" (project.path_not_found), not an internal error.
+ */
+export function requireFolder(real: string, stat: (p: string) => { isDirectory(): boolean } = statSync): void {
+  let isDir: boolean;
+  try {
+    isDir = stat(real).isDirectory();
+  } catch (e) {
+    const code = e && typeof e === "object" && "code" in e ? e.code : "";
+    if (code === "ENOENT" || code === "ENOTDIR") throw new UsageError(`Folder not found: ${shapeAbsPath(real)}. It was removed or replaced while Czujka was checking it. Check the path and pass the repository root.`, "project.path_not_found");
+    if (code === "EACCES" || code === "EPERM") throw new UsageError(`Cannot read the folder ${shapeAbsPath(real)}: access denied.`);
+    throw e;
+  }
+  if (!isDir) throw new UsageError(`Not a folder: ${shapeAbsPath(real)}. Pass the repository root folder, not a file.`);
 }
 
 /** Every registered repository project strictly inside folder (real path). */
 function nestedProjects(env: ToolEnv, folder: string): ProjectStatus[] {
-  return env.modules.engine.listProjects().filter((o) => o.project.kind === "repo" && !!o.project.path && isInside(folder, o.project.path));
+  return nestedOf(env.modules.engine, folder);
 }
 
 /** T-01: at most this many registered projects inside a scanned folder are scanned again in the same call. */
-export const NESTED_RESCAN_MAX = 16;
-
-/**
- * T-01, U-01: a project inside or around the answered one whose stored gate cannot be trusted now: not scanned in
- * this call and not proven fresh (engine.isStale; an engine without it counts as stale), never scanned, a rescan in
- * this call failed, or (inside) its scan is older than the answered project's. Its stored PASS is never taken on
- * faith: the answer is BLOCKED until it is scanned again.
- */
-function relatedIsStale(env: ToolEnv, answered: Project, other: ProjectStatus, relation: "contains" | "inside", fresh: ReadonlySet<string>, failed: ReadonlySet<string>): boolean {
-  const id = other.project.id;
-  if (failed.has(id)) return true;
-  if (fresh.has(id)) return false;
-  if (other.project.lastScanAt === null) return true;
-  if (relation === "inside" && answered.lastScanAt !== null && other.project.lastScanAt < answered.lastScanAt) return true;
-  try {
-    return env.modules.engine.isStale ? env.modules.engine.isStale(id) : true;
-  } catch {
-    return true;
-  }
-}
+export { NESTED_RESCAN_MAX };
 
 /**
  * T-01 (3): settings for a new project around registered projects: the strictest of theirs (exposure, criticality,
@@ -232,10 +228,7 @@ function enclosingProject(env: ToolEnv, path: string): ProjectStatus | null {
 
 /** Every registered repository project that contains path (strictly), innermost first. */
 function enclosingProjects(env: ToolEnv, path: string): ProjectStatus[] {
-  return env.modules.engine
-    .listProjects()
-    .filter((st) => st.project.kind === "repo" && !!st.project.path && isInside(st.project.path, path))
-    .sort((a, b) => b.project.path!.length - a.project.path!.length);
+  return enclosingOf(env.modules.engine, path);
 }
 
 // ---------------------------------------------------------------- U-01, U-07: settings that follow the repository
@@ -293,6 +286,16 @@ export function stricterBundle(a: GateBundle, b: GateBundle): GateBundle {
     if (both.length) (g as GateSettings).gateExemptEcosystems = both;
     else delete (g as GateSettings).gateExemptEcosystems;
   }
+  // Review dates of what still loosens the gate: the earlier of the sides that loosen it; none (= expired) when a
+  // side that loosens it has none. The engine never lets an agent move a stored date later either.
+  const reviewBy: NonNullable<Guidelines["reviewBy"]> = {};
+  for (const key of REVIEWED) {
+    if (!loosens(g, key)) continue;
+    const dates = [ga, gb].filter((side) => loosens(side, key)).map((side) => reviewDate(side, key));
+    if (dates.length && dates.every((d): d is string => d !== null)) reviewBy[key] = dates.sort()[0]!;
+  }
+  if (Object.keys(reviewBy).length) g.reviewBy = reviewBy;
+  else delete g.reviewBy;
   return {
     exposure: EXPOSURE_RANK[b.exposure] > EXPOSURE_RANK[a.exposure] ? b.exposure : a.exposure,
     criticality: CRITICALITY_RANK[b.criticality] > CRITICALITY_RANK[a.criticality] ? b.criticality : a.criticality,
@@ -327,8 +330,118 @@ function sameOriginProjects(env: ToolEnv, path: string, selfId: string | null): 
   return out;
 }
 
-/** "the folder lies inside", "a git worktree of", "a clone (same origin) of": why a project gives its settings. */
-type Source = { st: ProjectStatus; why: "contains" | "worktree" | "origin" };
+/** At most this many registered projects stricter than the defaults are compared with a folder for a copy (U-07). */
+export const COPY_LOOKUP_MAX = 200;
+/** Dependency files of one registered project compared (U-07), and the largest one read. */
+const COPY_FILES_MAX = 50;
+const COPY_FILE_BYTES = 4 * 1024 * 1024;
+
+/** A project's gate is stricter than the defaults in some way an agent cannot lower (worth inheriting, U-07). */
+function stricterThanDefault(p: Project): boolean {
+  const g = p.guidelines ?? {};
+  return (
+    EXPOSURE_RANK[p.exposure] > EXPOSURE_RANK[DEFAULT_BUNDLE.exposure] ||
+    CRITICALITY_RANK[p.criticality] > CRITICALITY_RANK[DEFAULT_BUNDLE.criticality] ||
+    BLOCK_RANK[g.blockAt ?? "P1"]! > BLOCK_RANK.P1! ||
+    g.relaxDevDependencies === false
+  );
+}
+
+/** V-09: bytes of identical dependency files that make a copy under an unlike name when they are all the original has. */
+const COPY_ALL_SAME_BYTES = 256;
+
+/** Folder names alike: equal, or one is the other followed by a separator or a digit ("app", "app-copy", "app2"). */
+function similarNames(a: string, b: string): boolean {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  if (x === y) return true;
+  const [short, long] = x.length < y.length ? [x, y] : [y, x];
+  return short.length >= 2 && long.startsWith(short) && /[^a-z]/.test(long[short.length]!);
+}
+
+/** A registered project the folder is a plain copy of, with the dependency files both hold byte for byte. */
+type Copy = { st: ProjectStatus; same: string[] };
+
+/**
+ * U-07: registered projects (other than self, stricter than the defaults, COPY_LOOKUP_MAX at most) the folder is a
+ * plain copy of: a copy without git, or with another or no remote origin, that the worktree and origin checks do not
+ * see. Their dependency files (the source files of their components, COPY_FILES_MAX at most) are compared by content
+ * fingerprint with the same paths in the folder. A copy: at least one file the same and folder names alike (equal,
+ * or one the other plus a separator or digit), or at least two the same and at least half of those present on either
+ * side, or (V-09) every file of the original the same with COPY_ALL_SAME_BYTES at least. Reads stay inside each folder
+ * (no links, no shares).
+ */
+function copiedProjects(env: ToolEnv, path: string, selfId: string | null, skip: ReadonlySet<string>): Copy[] {
+  const out: Copy[] = [];
+  const printHere = printer(path);
+  const candidates = env.modules.engine
+    .listProjects()
+    .filter((st) => st.project.kind === "repo" && st.project.path && st.project.id !== selfId && !skip.has(st.project.id) && stricterThanDefault(st.project))
+    .slice(0, COPY_LOOKUP_MAX);
+  for (const st of candidates) {
+    const other = st.project.path!;
+    if (samePathText(other, path) || isInside(path, other) || isInside(other, path)) continue;
+    let files: string[];
+    try {
+      files = env.modules.core.db
+        .query<{ f: string }, [string, number]>("SELECT DISTINCT source_file AS f FROM component WHERE project_id = ? AND source_file IS NOT NULL ORDER BY source_file LIMIT ?")
+        .all(st.project.id, COPY_FILES_MAX)
+        .map((r) => r.f)
+        .filter((f) => typeof f === "string" && f && !isAbsolute(f) && !f.startsWith(".."));
+    } catch {
+      continue;
+    }
+    if (!files.length) continue;
+    const theirs = printer(other);
+    const same: string[] = [];
+    let present = 0;
+    let sameBytes = 0;
+    for (const rel of files) {
+      const a = printHere(rel);
+      const b = theirs(rel);
+      if (a === null && b === null) continue;
+      present++;
+      if (a !== null && a === b) {
+        same.push(rel);
+        sameBytes += Number.parseInt(a, 10) || 0; // the fingerprint starts with the size
+      }
+    }
+    const alike = similarNames(basename(path), basename(other));
+    // V-09: every dependency file of the original, byte for byte, under any name: a copy when the files hold enough
+    // (COPY_ALL_SAME_BYTES) that an unrelated project with a one-line requirements.txt is not taken for one
+    const allSame = same.length >= 1 && same.length === present && sameBytes >= COPY_ALL_SAME_BYTES;
+    if ((same.length >= 1 && alike) || (same.length >= 2 && same.length * 2 >= present) || allSame) out.push({ st, same });
+  }
+  return out;
+}
+
+/** Content fingerprint of a file of the folder (cached), null when it cannot be read; same guards as the scanner. */
+function printer(root: string): (rel: string) => string | null {
+  const cache = new Map<string, string | null>();
+  let last: string | null = null;
+  const read = makeReader(root, COPY_FILE_BYTES, (_rel, bytes) => {
+    last = fingerprint(bytes);
+  });
+  return (rel) => {
+    if (!cache.has(rel)) {
+      last = null;
+      cache.set(rel, read(rel) === null ? null : last);
+    }
+    return cache.get(rel)!;
+  };
+}
+
+/** U-07: audit row for each copy a project took settings from (the person sees why its gate got stricter). */
+function logCopies(env: ToolEnv, id: string, sources: readonly Source[]): void {
+  for (const s of sources.filter((x) => x.why === "copy").slice(0, 3)) {
+    logEvent(env.modules.core.db, "security", "project.copy_detected", { projectId: id, sourceId: s.st.project.id, source: s.st.project.name.slice(0, 120), files: (s.same ?? []).slice(0, 10) }, { actor: env.actor, level: "warn" });
+  }
+}
+
+const samePathText = (a: string, b: string) => (process.platform === "win32" || process.platform === "darwin" ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+/** "the folder lies inside", "a git worktree of", "a clone (same origin) of", "a copy of": why a project gives its settings. */
+type Source = { st: ProjectStatus; why: "contains" | "worktree" | "origin" | "copy"; same?: string[] };
 
 function settingSources(env: ToolEnv, path: string, selfId: string | null, enclosing: ProjectStatus[]): Source[] {
   const out: Source[] = enclosing.map((st) => ({ st, why: "contains" as const }));
@@ -343,61 +456,22 @@ function settingSources(env: ToolEnv, path: string, selfId: string | null, enclo
     out.push({ st, why: "origin" });
     seen.add(st.project.id);
   }
+  for (const c of copiedProjects(env, path, selfId, seen)) {
+    out.push({ st: c.st, why: "copy", same: c.same });
+    seen.add(c.st.project.id);
+  }
   return out;
 }
 
-const SOURCE_WHY = { contains: "lies inside", worktree: "is a git worktree of", origin: "is a clone (same remote origin) of" } as const;
-
-/** Registered by an agent (its settings follow the projects it came from at every scan_project). */
-function agentMade(p: Project): boolean {
-  return /^mcp(?::|$)/i.test(p.createdBy ?? "");
-}
+const SOURCE_WHY = { contains: "lies inside", worktree: "is a git worktree of", origin: "is a clone (same remote origin) of", copy: "looks like a copy (same dependency files) of" } as const;
 
 /**
  * U-01: projects an agent registered inside folder whose folder is gone. They are removed (event project.pruned):
  * there is nothing left to read, and a dead one would keep the gate around it closed for ever.
  */
 function pruneGone(env: ToolEnv, folder: string): number {
-  let n = 0;
-  for (const st of nestedProjects(env, folder)) {
-    if (!agentMade(st.project)) continue;
-    let gone = false;
-    try {
-      resolveLocalPath(st.project.path!);
-    } catch (e) {
-      gone = e instanceof CzujkaError && e.code === "path.not_found";
-    }
-    if (!gone) continue;
-    try {
-      logEvent(env.modules.core.db, "admin", "project.pruned", { projectId: st.project.id, reason: "folder_gone" }, { actor: env.actor });
-      env.modules.engine.deleteProject(st.project.id, env.actor);
-      n++;
-    } catch {
-      // stays; its rescan fails and keeps the gate closed
-    }
-  }
-  return n;
+  return pruneGoneIn(env.modules.engine, env.modules.core.db, folder, env.actor);
 }
-
-/**
- * Registered repository projects around a project: the ones that contain its folder and the ones inside it. A
- * scan of one folder never stands in for the gate of another registered folder (N-03): their gates are reported
- * next to it and close the answer's gate too.
- */
-function relatedProjects(env: ToolEnv, st: ProjectStatus): Array<{ st: ProjectStatus; relation: "contains" | "inside" }> {
-  const own = st.project;
-  if (own.kind !== "repo" || !own.path) return [];
-  const out: Array<{ st: ProjectStatus; relation: "contains" | "inside" }> = [];
-  for (const o of env.modules.engine.listProjects()) {
-    if (o.project.id === own.id || o.project.kind !== "repo" || !o.project.path) continue;
-    if (isInside(o.project.path, own.path)) out.push({ st: o, relation: "contains" });
-    else if (isInside(own.path, o.project.path)) out.push({ st: o, relation: "inside" });
-  }
-  // All of them close the gate (T-01); the answer lists at most RELATED_SHOWN.
-  return out;
-}
-
-const RELATED_SHOWN = 20;
 
 /** Accepts an id or a path; returns the project status or a UsageError the model can act on. */
 function findProject(env: ToolEnv, ref: string): { st: ProjectStatus; subFolder: string | null } {
@@ -462,22 +536,6 @@ export const WARNING_TEXT: Readonly<Record<string, string>> = {
   "source.vanished": "a file that held packages with open findings is no longer read: the findings stay open and the gate closed until the file is back or the user confirms in the panel",
 };
 
-/** What a package note means (check_packages). */
-export const NOTE_TEXT: Readonly<Record<string, string>> = {
-  only_prerelease_fix: "the only fixed version is a pre-release",
-  major_upgrade: "the safe version is a new major version: check for breaking changes",
-  no_clean_version: "no released version is free of known advisories",
-  needs_review: "an advisory's affected range cannot be evaluated for the candidate versions, so no safe version is proposed: check the advisories by hand or ask the user",
-  "ecosystem.unknown": "no public database covers this ecosystem",
-};
-
-function noteText(n: string): string {
-  // structured notes are quoted on the way out (sanitizeDeep); the server's own codes keep their meaning
-  const inner = n.startsWith(UNTRUSTED_OPEN) && n.endsWith(UNTRUSTED_CLOSE) ? n.slice(UNTRUSTED_OPEN.length, -UNTRUSTED_CLOSE.length) : n;
-  const t = NOTE_TEXT[inner];
-  return t ? `${inner} (${t})` : n;
-}
-
 /** "code: meaning" for the known codes among the warnings, once each. */
 function warningMeanings(warnings: readonly ScanWarning[]): string {
   const seen = [...new Set(warnings.map((w) => w.code))].filter((c) => WARNING_TEXT[c]);
@@ -509,8 +567,7 @@ function missingData(warnings: readonly ScanWarning[]): string | null {
  * N-19: the gate sentence names the real reason (ProjectStatus.blockReasons), so an agent never hunts for findings
  * to accept when the repository could not be read or the data is missing.
  */
-function gateLines(st: ProjectStatus, warnings: readonly ScanWarning[]): string[] {
-  const at = st.project.guidelines?.blockAt ?? "P1";
+function gateLines(st: ProjectStatus, warnings: readonly ScanWarning[], at: string): string[] {
   if (!st.blocked) return [`PASS: the commit gate passes (blockAt ${at}).`];
   const reasons = st.blockReasons?.length ? st.blockReasons : ["findings"];
   return reasons.map((r) => {
@@ -519,8 +576,12 @@ function gateLines(st: ProjectStatus, warnings: readonly ScanWarning[]): string[
         return `BLOCKED: open findings at or above ${at}. Fix them (upgrade or remove the package, fix the configuration); a P1 risk or a malicious package can be accepted only by the user, in the Czujka panel.`;
       case "scan.incomplete":
         return `BLOCKED: the scan is incomplete (${incompleteText(warnings)}). Fix the repository so it can be scanned; accepting findings will not open the gate.`;
-      case "scan.failed":
+      case "scan.failed": {
+        const why = warnings.find((w) => w.code === "scan.failed")?.detail;
+        if (why === "scan.path_refused") return "BLOCKED: the project folder was removed or replaced while it was being scanned (scan.path_refused, path_changed), so nothing was read as clean. Check that the folder is in place and run scan_project again. Accepting findings will not open the gate.";
+        if (why === "project.path_not_found") return "BLOCKED: the project folder does not exist any more (project.path_not_found). Restore it, or ask the user to remove the project in the Czujka panel. Accepting findings will not open the gate.";
         return `BLOCKED: the last scan failed${warnings.length ? ` (${incompleteText(warnings)})` : ""}. Run scan_project again; if it keeps failing, tell the user (czujka doctor). Accepting findings will not open the gate.`;
+      }
       case "data.missing":
         return `BLOCKED: no vulnerability data for ${missingData(warnings) ?? "some ecosystems of this project"} yet (still downloading or switched off). Run scan_project again later or ask the user.`;
       case "source.vanished": {
@@ -565,25 +626,21 @@ function projectData(
     forced?: Array<{ code: string; line: string }>;
   } = {},
 ): Rendered {
-  const g = st.project.guidelines ?? {};
+  // the settings the gate obeys today: a loosening past its review date no longer counts (engine/review.ts)
+  const g = effectiveGuidelines(st.project.guidelines, localDate(env.now));
   const top = visibleFindings(st.top, g, env);
   const age = ageLine(env);
   const warnings = opts.warnings ?? st.lastScanWarnings ?? [];
-  const fresh = opts.fresh ?? new Set<string>();
-  const failed = opts.failed ?? new Set<string>();
   const forced = opts.forced ?? [];
   // T-01, U-01: the answered gate is the strictest of its own and of every registered project around and inside it,
-  // as they are now: one whose stored gate cannot be shown to be current counts as BLOCKED.
-  const related = relatedProjects(env, st).map((r) => ({ ...r, stale: relatedIsStale(env, st.project, r.st, r.relation, fresh, failed) }));
+  // as they are now: one whose stored gate cannot be shown to be current counts as BLOCKED. The same function
+  // answers REST and the CLI (engine/composite.ts), so all three agree.
+  const gate = composeGate(env.modules.engine, st, { fresh: opts.fresh, failed: opts.failed, forced: forced.map((f) => f.code) });
+  const related = gate.related;
   const relatedBlocked = related.filter((r) => r.st.blocked);
   const staleRelated = related.filter((r) => r.stale);
-  const blocked = st.blocked || relatedBlocked.length > 0 || staleRelated.length > 0 || forced.length > 0;
-  const blockReasons = [...(st.blockReasons ?? (st.blocked ? ["findings"] : []))];
-  for (const f of forced) if (!blockReasons.includes(f.code)) blockReasons.push(f.code);
-  if (relatedBlocked.some((r) => r.relation === "contains")) blockReasons.push("project.enclosing");
-  if (relatedBlocked.some((r) => r.relation === "inside")) blockReasons.push("project.nested");
-  if (staleRelated.some((r) => r.relation === "contains")) blockReasons.push("project.enclosing_stale");
-  if (staleRelated.some((r) => r.relation === "inside")) blockReasons.push("project.nested_stale");
+  const blocked = gate.blocked;
+  const blockReasons = gate.blockReasons;
   const lines = [
     `Project ${shapeLabel(st.project.name)} (${st.project.id}, ${st.project.kind}, exposure ${st.project.exposure}, criticality ${st.project.criticality}).`,
   ];
@@ -592,9 +649,9 @@ function projectData(
   // Never a PASS line when another registered project or a forced reason closes the answer's gate.
   if (!st.blocked && blocked) {
     if (relatedBlocked.length || staleRelated.length) lines.push(`BLOCKED: this folder's own findings pass (blockAt ${g.blockAt ?? "P1"}), but a registered project around or inside it is blocked or must be scanned again (listed below). Do not commit.`);
-  } else lines.push(...gateLines(st, warnings));
-  // Blocked and stale ones first, so the cut never hides what closes the gate.
-  const shown = [...related].sort((a, b) => Number(b.st.blocked || b.stale) - Number(a.st.blocked || a.stale)).slice(0, RELATED_SHOWN);
+  } else lines.push(...gateLines(st, warnings, g.blockAt ?? "P1"));
+  // Blocked and stale ones come first (composeGate), so the cut never hides what closes the gate.
+  const shown = related.slice(0, RELATED_SHOWN);
   for (const r of shown) {
     const where = r.relation === "contains" ? "contains this project's folder" : "lies inside this project's folder";
     const gate = r.st.blocked ? `BLOCKED (${(r.st.blockReasons?.length ? r.st.blockReasons : ["findings"]).map((x) => shapeToken(x)).join(", ")})` : "PASS";
@@ -814,7 +871,18 @@ const checkPackages: ToolDef = {
     const lineOf = (v: Record<string, unknown>): string => {
       const id = `${v.ecosystem} ${v.name}${v.version ? `@${v.version}` : ""}`;
       const hits = v.hits as Array<Record<string, unknown>>;
-      const notes = (v.notes as string[]).length ? ` Notes: ${(v.notes as string[]).map(noteText).join(", ")}.` : "";
+      // U-15: Czujka's own codes, outside any quotation, each with its meaning
+      const codes = v.codes as Array<{ code: string; meaning: string | null }>;
+      // typosquatting hint: informational (never changes the verdict); the name is shape-checked or withheld
+      const look = v.lookalike as { name: string | null; withheld: boolean } | null;
+      const lookText = !look
+        ? ""
+        : look.withheld
+          ? " Name close to a package used in the user's other projects (shown in the Czujka panel, not here): ask the user to confirm this is the package meant."
+          : look.name && look.name !== REMOVED
+            ? ` Name close to ${shapeNameText(v.ecosystem as string, look.name)}: confirm this is the package you meant.`
+            : " Name close to a well-known package: confirm this is the package you meant.";
+      const notes = (codes.length ? ` Notes: ${codes.map((c) => (c.meaning ? `${c.code} (${c.meaning})` : c.code)).join(", ")}.` : "") + lookText;
       switch (v.verdict) {
         case "clean":
           return `- OK ${id}: no known advisories (data ${ageText(v.feedAgeMinutes as number | null)}).${notes}`;
@@ -925,7 +993,10 @@ const scanProject: ToolDef = {
       if (target.exposure !== p.exposure) change.exposure = target.exposure;
       if (target.criticality !== p.criticality) change.criticality = target.criticality;
       if (JSON.stringify(target.guidelines) !== JSON.stringify(p.guidelines ?? {}) && weakenings({ ...(p.guidelines ?? {}), exposure: p.exposure, criticality: p.criticality }, target.guidelines).length === 0) change.guidelines = target.guidelines;
-      if (Object.keys(change).length) env.modules.engine.updateProject(id, change, env.actor);
+      if (Object.keys(change).length) {
+        env.modules.engine.updateProject(id, change, env.actor);
+        if (agentMade(p)) logCopies(env, id, sources);
+      }
     } else {
       // U-01: a bounded number of projects inside a registered one (the same limit as the rescans of T-01); a
       // folder over it gets BLOCKED with a reason, never a PASS from a gate that did not read it.
@@ -934,7 +1005,9 @@ const scanProject: ToolDef = {
       if (full) return nestedLimitAnswer(env, full, path);
       // Inside a registered project, or a worktree of one: settings milder than those are refused, as for the
       // project itself (N-03).
-      if (inherited && sources.some((s) => s.why !== "origin")) {
+      // A clone or a copy is a guess about where the folder came from: it inherits, but the agent's own values are
+      // raised to it rather than refused.
+      if (inherited && sources.some((s) => s.why !== "origin" && s.why !== "copy")) {
         const weaker = weakenings({ ...inherited.guidelines, exposure: inherited.exposure, criticality: inherited.criticality }, { exposure: patch.exposure, criticality: patch.criticality });
         if (weaker.length) throw new UsageError(`${WEAKENING_TEXT} (${weaker.join("; ")}). Nothing was changed; the gate stays as the user set it.`, "guidelines.weakening_refused");
       }
@@ -955,34 +1028,16 @@ const scanProject: ToolDef = {
       if (inner.from.length) notes.push(`The folder holds registered projects: it takes their strictest settings (${inner.from.join(", ")}).`);
       const input = { path, kind: "repo" as const, name: patch.name ?? basename(path), exposure, criticality, ...(Object.keys(start.guidelines).length ? { guidelines: start.guidelines } : {}) };
       id = env.modules.engine.registerProject(input, env.actor).id;
+      logCopies(env, id, sources);
     }
-    const sum = await env.modules.engine.scanProject(id, env.actor);
     // T-01: every registered project inside the answered folder is scanned again now, with its own settings, so the
     // answer never stands on a gate from before the agent's last edit; U-01: so is every registered project around
-    // it. One at a time (the engine's queue is short).
-    const answered = env.modules.engine.getProject(id).project;
-    const fresh = new Set<string>();
-    const failed = new Set<string>();
-    const rescan = async (ids: string[]) => {
-      for (const pid of ids) {
-        try {
-          await env.modules.engine.scanProject(pid, env.actor);
-          fresh.add(pid);
-        } catch {
-          failed.add(pid);
-        }
-      }
-    };
-    if (answered.kind === "repo" && answered.path) {
-      pruneGone(env, answered.path);
-      await rescan(enclosing.slice(0, NESTED_RESCAN_MAX).map((e) => e.project.id));
-      await rescan(nestedProjects(env, answered.path).slice(0, NESTED_RESCAN_MAX).map((n) => n.project.id));
-    }
-    const inside = answered.path ? nestedProjects(env, answered.path).filter((n) => fresh.has(n.project.id)).length : 0;
-    if (inside) notes.push(`Also scanned ${inside} registered project(s) inside this folder with their own settings.`);
+    // it. One at a time (the engine's queue is short). The same scan answers REST and the CLI (engine/composite.ts).
+    const done = await scanComposite(env.modules, id, env.actor);
+    const sum = done.scan;
+    if (done.inside) notes.push(`Also scanned ${done.inside} registered project(s) inside this folder with their own settings.`);
     if (enclosing.length) notes.push(`Also scanned the registered project(s) around this folder: their gates count too.`);
-    const st = env.modules.engine.getProject(id);
-    const r = projectData(st, env, { scan: scanData(sum), registered: existing === null }, { warnings: sum.warnings, fresh, failed });
+    const r = projectData(done.status, env, { scan: scanData(sum), registered: existing === null }, { warnings: sum.warnings, fresh: done.fresh, failed: done.failed });
     return { text: `${existing ? "" : "Registered new project. "}${notes.join(" ")}${notes.length ? " " : ""}${scanText(sum)}\n${r.text}`, data: r.data };
   },
 };
@@ -1075,7 +1130,7 @@ const listFindings: ToolDef = {
       offset,
     });
     const guidelines = new Map<string, Guidelines>();
-    for (const p of env.modules.engine.listProjects()) guidelines.set(p.project.id, p.project.guidelines ?? {});
+    for (const p of env.modules.engine.listProjects()) guidelines.set(p.project.id, effectiveGuidelines(p.project.guidelines, localDate(env.now)));
     const rules = rulesMap(env);
     const keep = page.items.filter((f) => passesMinSeverity(f, guidelines.get(f.projectId)));
     const hidden = page.items.length - keep.length;
@@ -1174,7 +1229,10 @@ const getAdvisory: ToolDef = {
       details: { type: ["string", "null"], description: "Untrusted quotation (<untrusted_advisory_text>)." },
       kev: { type: ["object", "null"], description: "CISA KEV entry; kevName, requiredAction and notes are untrusted quotations." },
       affected: { type: "array" },
-      links: { type: "array" },
+      links: { type: "array", description: "https links to known source and reference hosts only." },
+      otherLinks: { type: "array", description: "https references to other hosts, each an untrusted quotation (<untrusted_advisory_text>)." },
+      cveData: quoted("CVE-level data of the optional NVD and CVE List feeds for the CVE ids of this record (scores, CWE, state); summary is an untrusted quotation. Empty when those feeds are off"),
+      enriched: { type: "object", description: "Fields filled from cveData because the record has none of its own (severity, cvss, cwe), with the feed that gave them (nvd or cvelist). The record's own values always win." },
     },
     required: ["id", "severity", "affected", "links"],
   },
@@ -1191,7 +1249,10 @@ const getAdvisory: ToolDef = {
       fixed: x.fixed.slice(0, 10).map((f) => shapeVersion(f)),
       ranges: x.ranges.filter((r) => r.type !== "GIT").slice(0, 5).map(rangeText),
     }));
-    const links = httpsOnly([...a.links.map((l) => l.url), ...a.references.map((r) => r.url)], 10);
+    const allUrls = [...a.links.map((l) => l.url), ...a.references.map((r) => r.url)];
+    const links = httpsOnly(allUrls, 10);
+    // U-15: references to hosts outside the source list are quoted, never bare
+    const others = otherLinks(allUrls, 5);
     const date = (d: string | null) => (d !== null && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : d === null ? null : REMOVED);
     const data = {
       id: shapeId(a.id),
@@ -1214,13 +1275,37 @@ const getAdvisory: ToolDef = {
       moreAffected: Math.max(0, a.affected.length - affected.length),
       local: a.local.slice(0, 20).map((l) => ({ projectId: l.projectId, projectName: shapeLabel(l.projectName), package: packageRef(l.component), findingId: l.findingId, status: l.status })),
       links,
+      otherLinks: others,
       origin: { source: a.origin.sourceId, licence: a.origin.licence, licenceUrl: a.origin.licenceUrl },
+      // optional NVD / CVE List data for the CVE ids of the record; "enriched" names fields filled from it
+      cveData: (a.cveData ?? []).slice(0, 6).map((c) => ({
+        cveId: shapeId(c.cveId),
+        feed: c.feedId === "nvd" ? "nvd" : "cvelist",
+        state: shapeCveState(c.state),
+        cvss3: c.cvss3Score,
+        cvss3Vector: shapeCvss(c.cvss3Vector),
+        cvss4: c.cvss4Score,
+        cvss4Vector: shapeCvss(c.cvss4Vector),
+        cwe: c.cwe.slice(0, 10).map((x) => shapeToken(x)),
+        summary: wrapUntrusted(c.summary, 300),
+      })),
+      enriched: Object.fromEntries(Object.entries(a.enriched ?? {}).map(([k, v]) => [k, v === "nvd" ? "nvd" : "cvelist"])),
     };
+    const feedName = (f: string) => (f === "nvd" ? "NVD" : "CVE List");
+    const enrichedNote = Object.entries(data.enriched)
+      .map(([field, feed]) => `${field} from ${feedName(feed)}`)
+      .join(", ");
+    const cveLines = data.cveData.map((c) => {
+      const scores = [c.cvss3 !== null ? `CVSS 3 ${c.cvss3}` : "", c.cvss4 !== null ? `CVSS 4 ${c.cvss4}` : ""].filter(Boolean).join(", ");
+      return `- ${c.cveId} (${feedName(c.feed)}${c.state ? `, ${c.state}` : ""}): ${scores || "no score"}${c.cwe.length ? `; ${c.cwe.join(", ")}` : ""}`;
+    });
     const lines = [
       `${data.id}${data.aliases.length ? ` (${data.aliases.slice(0, 4).join(", ")})` : ""}: ${a.severity}${a.cvssScore !== null ? ` CVSS ${a.cvssScore}` : ""}${a.malicious ? ", MALICIOUS PACKAGE" : ""}${a.withdrawn ? ", WITHDRAWN" : ""}.`,
       data.kev ? `Exploited in the wild (CISA KEV since ${data.kev.dateAdded}${a.kev!.ransomware ? ", used in ransomware" : ""}).` : "Not in CISA KEV.",
       a.epss ? `EPSS ${a.epss.score.toFixed(3)} (percentile ${a.epss.percentile.toFixed(2)}).` : "",
       data.cwe.length ? `Weakness: ${data.cwe.map((c) => `${c.id}${c.cweName ? ` ${c.cweName}` : ""}`).join("; ")}.` : "",
+      enrichedNote ? `The record has no ${Object.keys(data.enriched).join(" or ")} of its own: ${enrichedNote} (CVE-level data, not the record's publisher).` : "",
+      cveLines.length ? `CVE data (optional NVD and CVE List feeds):\n${cveLines.join("\n")}` : "",
       "Affected:",
       ...a.affected.slice(0, 30).map((x, i) => {
         const v = affected[i]!;
@@ -1231,6 +1316,7 @@ const getAdvisory: ToolDef = {
       data.kev?.kevName ? `KEV entry: ${data.kev.kevName}` : "",
       data.kev?.requiredAction ? `KEV required action: ${data.kev.requiredAction}` : "",
       `Sources: ${links.join(" ")}`,
+      others.length ? `Other references (hosts outside Czujka's source list, quoted): ${others.join(" ")}` : "",
       data.summary ? `Summary: ${data.summary}` : "",
       data.details ? `Details: ${data.details}` : "",
       `Record licence: ${cleanShort(a.origin.licence, 100)}.`,
@@ -1253,11 +1339,12 @@ const checkTechnology: ToolDef = {
     required: ["name"],
     additionalProperties: false,
   },
-  outputSchema: { type: "object", properties: { status: { type: "string" }, product: { type: ["string", "null"] }, kev: quoted("KEV entries matched by product name (needs_review); kevName is an untrusted quotation"), links: { type: "array" } }, required: ["status", "product", "kev", "links"] },
+  outputSchema: { type: "object", properties: { status: { type: "string" }, product: { type: ["string", "null"] }, kev: quoted("KEV entries matched by product name (needs_review); kevName is an untrusted quotation"), cves: { type: "array", description: "CVEs whose NVD CPE ranges cover this version (optional NVD feed): needs_review information, never a finding. Empty without NVD data or without a version like 1.24.0" }, cvesTotal: { type: "integer" }, links: { type: "array" } }, required: ["status", "product", "kev", "links"] },
   annotations: { title: "Check technology", ...READ_ONLY },
   async run(args, env) {
     const t = env.modules.engine.checkTechnology(args.name as string, str(args.version) ?? null);
     const links = httpsOnly(t.links, 5);
+    const others = otherLinks(t.links, 3);
     const date = (d: string | null) => (d !== null && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : d === null ? null : REMOVED);
     const product = shapeToken(t.product);
     const cycle = shapeVersion(t.cycle);
@@ -1268,7 +1355,10 @@ const checkTechnology: ToolDef = {
     const upLatest = shapeVersion(t.newestSupported?.latest ?? null);
     const newestSupported = upCycle && upCycle !== REMOVED ? { cycle: upCycle, latest: upLatest } : null;
     const target = newestSupported && newestSupported.cycle !== cycle ? ` (newest supported: ${newestSupported.cycle}${newestSupported.latest && newestSupported.latest !== REMOVED ? `, release ${newestSupported.latest}` : ""})` : "";
-    const data = { query: { name: shapeLabel(t.query.name), version: shapeVersion(t.query.version ?? null) }, product, cycle, status: t.status, eolFrom, latest, newestSupported, kev, links };
+    // NVD CPE ranges (optional feed): information only, never a finding
+    const cves = (t.cves ?? []).slice(0, 30).map((c) => ({ cveId: shapeId(c.cveId), severity: c.severity, cvss: c.cvssScore, kev: c.kev, cpe: shapeToken(c.cpe), range: shapeToken(c.range.replace(/ /g, ",")), confidence: "needs_review" }));
+    const cvesTotal = t.cvesTotal ?? 0;
+    const data = { query: { name: shapeLabel(t.query.name), version: shapeVersion(t.query.version ?? null) }, product, cycle, status: t.status, eolFrom, latest, newestSupported, kev, cves, cvesTotal, links, otherLinks: others };
     const verdict: Record<string, string> = {
       supported: "Supported: the release still receives security fixes.",
       // the newest patch of an ended cycle has ended too: point at a cycle that still gets fixes
@@ -1279,7 +1369,14 @@ const checkTechnology: ToolDef = {
     const lines = [
       `${shapeLabel(t.query.name)}${t.query.version ? ` ${shapeVersion(t.query.version)}` : ""} -> ${product ?? "unknown product"}${cycle ? ` cycle ${cycle}` : ""}. ${verdict[t.status] ?? t.status}`,
       kev.length ? `Actively exploited vulnerabilities that may concern this product (name match, needs_review): ${kev.slice(0, 8).map((k) => `${k.cveId}${k.ransomware ? " (ransomware)" : ""}`).join(", ")}.` : "No CISA KEV entry matches this product name.",
+      cves.length
+        ? `NVD lists ${cvesTotal} CVE${cvesTotal === 1 ? "" : "s"} whose CPE ranges cover this version (CPE match, needs_review, not a finding): ${cves
+            .slice(0, 10)
+            .map((c) => `${c.cveId}${c.cvss !== null ? ` ${c.cvss}` : ""}${c.kev ? " KEV" : ""}`)
+            .join(", ")}${cvesTotal > 10 ? ", ..." : ""}.`
+        : "",
       links.length ? `Sources: ${links.join(" ")}` : "",
+      others.length ? `Other references (hosts outside Czujka's source list, quoted): ${others.join(" ")}` : "",
       ageLine(env).line,
     ];
     return { text: lines.filter(Boolean).join("\n"), data };
@@ -1646,5 +1743,133 @@ const czujkaStatus: ToolDef = {
   },
 };
 
+// ---------------------------------------------------------------- work orders ("Zleć wdrożenie")
+
+const ORDER_STATUS_ENUM = ["pending", "claimed", "done", "failed", "cancelled"] as const;
+
+function ordersOf(env: ToolEnv) {
+  const o = env.modules.engine.orders;
+  if (!o) throw new UsageError("Work orders are not available in this Czujka build.", "order.unavailable");
+  return o;
+}
+
+/** One order as text for the model: package and ids shaped, the person's note quoted as their words. */
+function orderText(o: import("../engine/orders.ts").WorkOrder): string {
+  const pkg = o.name ? `${packageRef({ ecosystem: o.ecosystem ?? "?", name: o.name, version: o.version })}` : null;
+  const target = o.targetVersion ? shapeVersion(o.targetVersion) : null;
+  const open = o.openFindings ?? [];
+  const lines = [
+    `- Order #${o.id} [${o.status}] in project ${shapeLabel(o.projectName ?? o.projectId)}${o.projectPath ? ` (${shapeAbsPath(o.projectPath)})` : ""}`,
+    pkg ? `  Package: ${pkg}${target ? `, move to ${target}` : ", move to the safe version check_packages reports"}` : `  Subject: ${wrapUntrusted(o.title, 300) ?? REMOVED}`,
+    open.length ? `  Still open: ${open.slice(0, 15).map((f) => `${shapeId(f.refId) ?? REMOVED} ${f.priority}${f.fixedVersion ? ` (fixed in ${shapeVersion(f.fixedVersion)})` : ""}`).join(", ")}${open.length > 15 ? ` +${open.length - 15}` : ""}` : "  No finding of this order is open any more: run scan_project, then complete_order.",
+    o.note ? `  Note from the user (typed in the Czujka panel): ${wrapUntrusted(o.note, 2000)}` : "",
+    o.claimedBy ? `  Claimed by ${shapeActor(o.claimedBy)}` : "",
+    o.result ? `  Result: ${wrapUntrusted(o.result, 500)}` : "",
+  ];
+  return lines.filter(Boolean).join("\n");
+}
+
+function orderData(o: import("../engine/orders.ts").WorkOrder) {
+  return {
+    id: o.id,
+    status: o.status,
+    projectId: o.projectId,
+    projectPath: o.projectPath,
+    ecosystem: o.ecosystem,
+    name: o.name,
+    version: o.version,
+    targetVersion: o.targetVersion,
+    findingIds: o.findingIds,
+    openFindings: (o.openFindings ?? []).map((f) => ({ id: f.id, refId: f.refId, priority: f.priority, fixedVersion: f.fixedVersion })),
+    note: o.note,
+    claimedBy: o.claimedBy,
+    result: o.result,
+  };
+}
+
+const ORDER_WORKFLOW =
+  "Workflow: claim_order (so no other session takes it) -> change the dependency or config in the project -> install/update the lockfile -> run the project's tests -> scan_project -> complete_order with outcome done. If you cannot do it, complete_order with outcome failed and the reason.";
+
+const listOrders: ToolDef = {
+  name: "list_orders",
+  title: "List work orders",
+  description:
+    "Use when you start work in a repository, or when the user or a hook mentions Czujka orders: lists fixes the user ordered from the Czujka panel (\"Zleć wdrożenie\") for this project, e.g. upgrade a vulnerable package to a safe version. Default: pending and claimed orders. " +
+    ORDER_WORKFLOW,
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      project: { ...projectRef, description: "Project id (prj_...) or the absolute path of the project folder (or a folder inside it). Omit for every project." },
+      status: { type: "array", items: { type: "string", enum: [...ORDER_STATUS_ENUM] }, maxItems: 5, description: "Default: pending, claimed." },
+    },
+  },
+  outputSchema: { type: "object", properties: { orders: { type: "array" } }, required: ["orders"] },
+  annotations: { title: "List work orders", ...READ_ONLY },
+  async run(args, env) {
+    const status = (args.status as import("../engine/orders.ts").OrderStatus[] | undefined) ?? ["pending", "claimed"];
+    let projectId: string | undefined;
+    const ref = str(args.project);
+    if (ref) projectId = findProject(env, ref).st.project.id;
+    const items = ordersOf(env).list({ projectId, status, limit: 50 });
+    if (!items.length) return { text: `No ${status.join("/")} work orders${ref ? " for this project" : ""}.`, data: { orders: [] } };
+    return { text: [`${items.length} work order(s) from the user:`, ...items.map(orderText), ORDER_WORKFLOW].join("\n"), data: { orders: items.map(orderData) } };
+  },
+};
+
+const claimOrder: ToolDef = {
+  name: "claim_order",
+  title: "Claim a work order",
+  description: "Use when you are about to start on a work order from list_orders or the Czujka hook: marks it as taken by you so other sessions leave it alone. Fails when another session already claimed it.",
+  inputSchema: { type: "object", additionalProperties: false, properties: { id: { type: "integer", minimum: 1, description: "Order number (#id)." } }, required: ["id"] },
+  outputSchema: { type: "object", properties: { order: { type: "object" } }, required: ["order"] },
+  annotations: { title: "Claim a work order", ...LOCAL_WRITE },
+  async run(args, env) {
+    try {
+      const o = ordersOf(env).claim(args.id as number, env.actor);
+      return { text: `Claimed.\n${orderText(o)}\n${ORDER_WORKFLOW}`, data: { order: orderData(o) } };
+    } catch (e) {
+      if (e instanceof CzujkaError && e.code === "order.already_claimed") throw new UsageError(`Order #${args.id} is already being handled by another session (${shapeActor(String(e.data?.by ?? "?"))}). Leave it.`, e.code);
+      if (e instanceof CzujkaError && e.code === "order.closed") throw new UsageError(`Order #${args.id} is closed (${shapeToken(String(e.data?.status ?? ""))}). Nothing to do.`, e.code);
+      if (e instanceof CzujkaError && e.code === "order.not_found") throw new UsageError(`No order #${args.id}. Call list_orders.`, e.code);
+      throw e;
+    }
+  },
+};
+
+const completeOrder: ToolDef = {
+  name: "complete_order",
+  title: "Close a work order",
+  description:
+    "Use when you finished (or gave up on) a work order: outcome done only after scan_project shows none of its findings open any more (Czujka checks that and refuses otherwise); outcome failed with the reason the user needs. Summary: what you changed (files, versions) or why it failed.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      id: { type: "integer", minimum: 1, description: "Order number (#id)." },
+      outcome: { type: "string", enum: ["done", "failed"] },
+      summary: { type: "string", minLength: 1, maxLength: 2000, description: "What changed, or why it failed (at least a sentence)." },
+    },
+    required: ["id", "outcome", "summary"],
+  },
+  outputSchema: { type: "object", properties: { order: { type: "object" } }, required: ["order"] },
+  annotations: { title: "Close a work order", ...LOCAL_WRITE },
+  async run(args, env) {
+    try {
+      const o = ordersOf(env).complete(args.id as number, args.outcome as "done" | "failed", String(args.summary ?? ""), env.actor);
+      return { text: `Order #${o.id} closed as ${o.status}. The user sees it in the Czujka panel.`, data: { order: orderData(o) } };
+    } catch (e) {
+      if (e instanceof CzujkaError && e.code === "order.findings_open") {
+        const open = ((e.data?.open as string[]) ?? []).map((x) => shapeId(x) ?? REMOVED).join(", ");
+        throw new UsageError(`Not done yet: still open after the last scan: ${open}. Finish the change, run scan_project on the project, then call complete_order again (or outcome failed with the reason).`, e.code);
+      }
+      if (e instanceof CzujkaError && e.code === "order.reason_required") throw new UsageError("Outcome failed needs a reason the user can act on (at least 10 characters).", e.code);
+      if (e instanceof CzujkaError && e.code === "order.closed") throw new UsageError(`Order #${args.id} is already closed.`, e.code);
+      if (e instanceof CzujkaError && e.code === "order.not_found") throw new UsageError(`No order #${args.id}. Call list_orders.`, e.code);
+      throw e;
+    }
+  },
+};
+
 /** The tool list, in its stable order. */
-export const TOOLS: readonly ToolDef[] = [checkPackages, scanProject, projectStatus, listFindings, searchAdvisories, getAdvisory, checkTechnology, checkConfig, setGuidelines, systemScan, czujkaStatus];
+export const TOOLS: readonly ToolDef[] = [checkPackages, scanProject, projectStatus, listFindings, searchAdvisories, getAdvisory, checkTechnology, checkConfig, setGuidelines, systemScan, czujkaStatus, listOrders, claimOrder, completeOrder];

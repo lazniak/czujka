@@ -1,20 +1,22 @@
 // scanPath: walk, parse, merge lockfiles with manifests, run config rules. Read-only (Z6).
 
 import { lstatSync } from "node:fs";
-import { lstat, readFile } from "node:fs/promises";
-import { dirname as pathDirname, join, relative, resolve } from "node:path";
+import { lstat } from "node:fs/promises";
+import { dirname as pathDirname, join, posix, relative, resolve } from "node:path";
 import { LIMITS } from "../core/config.ts";
 import { normalizeName, resolveEcosystem } from "../core/ecosystems.ts";
-import { assertLocalPath, resolveLocalPath } from "../core/localpath.ts";
+import { assertLocalPath, openVerifiedDir, pathRaceError, readVerifiedFile, resolveLocalPath, type VerifiedDir } from "../core/localpath.ts";
 import { CzujkaError, type Component, type ConfigHit, type ScanResult, type ScanWarning } from "../core/types.ts";
 import { FormatError } from "./formats/jsonc.ts";
 import { compileGlob, compilePattern, GlobBudgetError, isIgnored, matchCompiled, matchesAny, parseGitignore, type IgnoreFile, type MatchBudget } from "./glob.ts";
 import { INCOMPLETE_WARNING_CODES } from "./incomplete.ts";
 import { isKnownDependencyFile, PYPROJECT_DYNAMIC_ROW, unreadDependencyFile, unreadWarnings, type UnreadFile } from "./known.ts";
 import { findParser, PYPROJECT_DYNAMIC, type ParserDef } from "./parsers/index.ts";
-import { dirname, type ProjectRef } from "./parsers/common.ts";
-import { MAX_LOCKFILE_BYTES, runRules, wantsConfigFile, wantsFile, type RuleContext } from "./rules/index.ts";
-import { ALWAYS_SKIP_DIRS, makeDirLister, makeReader, Pacer, resolveRoot, walk } from "./walk.ts";
+import { dirname, outsideRefsOf, type OutsideRef, type ProjectRef } from "./parsers/common.ts";
+import { isRegistryConfigFile, registryConfigNotes } from "./registries.ts";
+import { MAX_FILE_BYTES, MAX_LOCKFILE_BYTES, oversizedRuleFile, runRules, wantsConfigFile, wantsFile, type RuleContext } from "./rules/index.ts";
+import { looksLikeK8sWorkload } from "./rules/k8s.ts";
+import { ALWAYS_SKIP_DIRS, fingerprint, makeDirLister, makeReader, Pacer, resolveRoot, walk } from "./walk.ts";
 
 export interface ScanOptions {
   exclude?: string[];
@@ -22,6 +24,8 @@ export interface ScanOptions {
   signal?: AbortSignal;
   /** Hard limit for the whole scan (ms). Default DEFAULT_SCAN_TIMEOUT_MS. Past it the scan stops with "scan.timeout". */
   timeoutMs?: number;
+  /** Progress: "walk" once before the walk, "files" before each file read (done = files read so far). Called often: keep it cheap. */
+  onProgress?: (phase: "walk" | "files", done: number, total: number | null) => void;
 }
 
 export const DEFAULT_SCAN_TIMEOUT_MS = 120_000;
@@ -33,6 +37,8 @@ const MAX_RULE_FILES = 50_000;
 const MAX_RULE_BYTES = 512 * 1024 * 1024;
 /** Manifests that normally come with a lockfile; without one their ranges give "needs review" results. */
 const EXPECTS_LOCKFILE = new Set(["npm.package-json", "pypi.pyproject", "pypi.pipfile", "cargo.toml", "packagist.json"]);
+/** Parsers whose "outside:" folders no lockfile next to or above them covers (see the loop over `outside`). */
+const NEVER_COVERED_OUTSIDE: ReadonlySet<string> = new Set(["pypi.requirements", "go.work", "maven.gradle-settings"]);
 
 /** Text of a file: UTF-8, or UTF-16 when it starts with a BOM (some *.csproj and packages.config). */
 export function decodeText(buf: Uint8Array): string {
@@ -298,6 +304,48 @@ async function resolveRefs(
   }
 }
 
+/** True when `needle` stands in `text` as a whole path: no path character before it, none (or no "/x") after it. */
+function mentionsPath(text: string, needle: string): boolean {
+  if (!needle) return false;
+  const pathChar = /[A-Za-z0-9_.\-]/;
+  for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) {
+    const before = i > 0 ? text[i - 1]! : "";
+    if (before && (pathChar.test(before) || before === "/")) continue;
+    const after = text[i + needle.length] ?? "";
+    const next = text[i + needle.length + 1] ?? "";
+    if (pathChar.test(after) || (after === "/" && pathChar.test(next))) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * U-13: does the lockfile (its text, its folder relative to the root) name the local folder `ref` outside the root?
+ * npm, yarn, pnpm, bun, Poetry, uv, Pipenv and PDM write the folder's path relative to the lockfile (or as the
+ * manifest wrote it); Cargo.lock names a path crate only by its name, so for crates.io the name is looked for. Text
+ * only: separators unified, JSON-escaped slashes undone, case folded on Windows and macOS. Null text: not named.
+ */
+export function lockNamesFolder(text: string | null, lockDir: string, ref: OutsideRef, ecosystem: string | null): boolean {
+  if (text === null) return false;
+  if (ecosystem === "crates.io") {
+    if (!ref.name) return false;
+    const name = ref.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^name\\s*=\\s*"${name}"\\s*$`, "m").test(text);
+  }
+  const fold = (s: string) => (FOLD_CASE ? s.toLowerCase() : s);
+  const hay = fold(text.replace(/\\\\/g, "/").replace(/\\\//g, "/").replace(/\\/g, "/"));
+  const written = ref.target.trim().replace(/^(file|link|portal):/i, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const needles = new Set<string>();
+  if (written) needles.add(written.replace(/^\.\/+/, ""));
+  // relative to the lockfile's folder, as npm, pnpm, Poetry and uv write it (only for a relative path)
+  if (written && !/^([A-Za-z]:|\/|~)/.test(written)) {
+    const abs = posix.normalize(posix.join("/root", ref.from, written));
+    const rel = posix.relative(posix.join("/root", lockDir), abs);
+    if (rel) needles.add(rel);
+  }
+  return [...needles].some((n) => mentionsPath(hay, fold(n)));
+}
+
 /** A ".git" entry in the folder, seen without following it (a link to a share is never opened, U-16). */
 function hasGitEntry(dir: string): boolean {
   try {
@@ -370,23 +418,39 @@ function capWarnings(warnings: ScanWarning[]): ScanWarning[] {
  * (git add -f), and the package manager will still install from it.
  */
 export async function scanPath(root: string, opts: ScanOptions = {}): Promise<ScanResult> {
+  try {
+    return await scanPathChecked(root, opts);
+  } catch (e) {
+    // S-13: the folder vanished or was swapped after it was checked: scan.path_refused (path_changed), not a raw ENOENT
+    throw pathRaceError(e, root) ?? e;
+  }
+}
+
+async function scanPathChecked(root: string, opts: ScanOptions): Promise<ScanResult> {
   const t0 = performance.now();
   const real = await resolveRoot(root);
+  verifyRoot(real).close();
   const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_SCAN_TIMEOUT_MS;
   const pacer = new Pacer(opts.signal, t0 + timeoutMs);
   const warnings: ScanWarning[] = [];
+  opts.onProgress?.("walk", 0, null);
   const walked = await walk(real, {
     exclude: opts.exclude,
     signal: opts.signal,
     pacer,
-    want: (rel) => isKnownDependencyFile(rel) || wantsFile(rel, 0),
+    want: (rel) => isKnownDependencyFile(rel) || wantsFile(rel, 0) || isRegistryConfigFile(rel),
     important: (rel) => isKnownDependencyFile(rel),
     probeWant: (rel) => wantsConfigFile(rel, 0),
   });
   warnings.push(...walked.warnings);
 
   const readFiles = new Set<string>();
-  const read = makeReader(real, LIMITS.maxScanFileBytes, (rel) => readFiles.add(rel));
+  /** U-06: content fingerprint per file read (the first read of a path wins, a later one of the same bytes is equal). */
+  const prints: Record<string, string> = {};
+  const read = makeReader(real, LIMITS.maxScanFileBytes, (rel, bytes) => {
+    readFiles.add(rel);
+    prints[rel] ??= fingerprint(bytes);
+  });
 
   // .gitignore context for rules that care whether a file would be committed
   const ignoreFiles: IgnoreFile[] = [];
@@ -454,8 +518,29 @@ export async function scanPath(root: string, opts: ScanOptions = {}): Promise<Sc
   let ruleFiles = 0;
   let ruleBytes = 0;
   let rulesCapped = false;
+  /**
+   * V-04: a file a rule would read but too big for the rules was dropped without a word (a Dockerfile padded to
+   * 1.1 MB with privileged: true gave PASS). A deployment configuration, or a big YAML with a Kubernetes workload,
+   * makes the scan incomplete (config.too_large) until a person skips the file. Big source files only the secrets and
+   * general rules would read stay skipped without a warning (a bundle or a data file in an ordinary project is not an
+   * alarm; BEZPIECZENSTWO.md 6).
+   */
+  const oversized = (f: { rel: string; abs: string; size: number; probed?: boolean }): void => {
+    const kind = oversizedRuleFile(f.rel, f.probed === true);
+    if (!kind || kind === "other") return;
+    let config = kind === "config";
+    if (kind === "k8s") {
+      try {
+        config = f.size > LIMITS.maxScanFileBytes || looksLikeK8sWorkload(decodeText(readVerifiedFile(f.abs, LIMITS.maxScanFileBytes)));
+      } catch {
+        config = true; // not readable now: it may hold a workload
+      }
+    }
+    if (config) warnings.push({ code: "config.too_large", file: f.rel, detail: String(f.size) });
+  };
   for (let fi = 0; fi < walked.files.length; fi++) {
     const f = walked.files[fi]!;
+    opts.onProgress?.("files", fi, walked.files.length);
     if (!(await pacer.tick())) {
       const left = walked.files.slice(fi).filter((x) => isKnownDependencyFile(x.rel));
       warnings.push({ code: "scan.timeout", file: left[0]?.rel, detail: `unread:${left.length}` });
@@ -465,6 +550,7 @@ export async function scanPath(root: string, opts: ScanOptions = {}): Promise<Sc
     if (!def && unreadDependencyFile(f.rel)) unread.push(f);
     // files found by the probe of a skipped folder: dependency lists and configuration files (U-19), no source files
     const forRules = f.probed ? wantsConfigFile(f.rel, f.size) : wantsFile(f.rel, f.size);
+    if (!forRules && f.size > MAX_FILE_BYTES) oversized(f);
     if (!def && !forRules) continue;
     if (f.size > LIMITS.maxScanFileBytes || (!def && f.size > MAX_LOCKFILE_BYTES)) {
       warnings.push({ code: def ? "file.too_large" : "file.skipped_large", file: f.rel, detail: String(f.size) });
@@ -486,9 +572,15 @@ export async function scanPath(root: string, opts: ScanOptions = {}): Promise<Sc
         if (def) warnings.push({ code: st.isSymbolicLink() ? "manifest.link_skipped" : "manifest.unreadable", file: f.rel });
         continue;
       }
-      content = decodeText(await readFile(f.abs));
-    } catch {
-      warnings.push({ code: def ? "manifest.unreadable" : "file.unreadable", file: f.rel });
+      // S-13: read from a handle whose real path is checked; a folder swapped for a link after the walk is caught.
+      // U-06: the fingerprint is taken of exactly these bytes.
+      const bytes = readVerifiedFile(f.abs, LIMITS.maxScanFileBytes);
+      prints[f.rel] = fingerprint(bytes);
+      content = decodeText(bytes);
+    } catch (e) {
+      const code = e instanceof CzujkaError ? e.code : "";
+      if (code === "file.too_large") warnings.push({ code: def ? "file.too_large" : "file.skipped_large", file: f.rel, detail: String((e as CzujkaError).data.size ?? f.size) });
+      else warnings.push({ code: def ? "manifest.unreadable" : "file.unreadable", file: f.rel, ...(code === "path.changed" || code === "path.not_local" ? { detail: "path_changed" } : {}) });
       continue;
     }
     readFiles.add(f.rel);
@@ -503,6 +595,14 @@ export async function scanPath(root: string, opts: ScanOptions = {}): Promise<Sc
       const rel = f.rel;
       configHits.push(...runRules(rel, content, { disabledRules: opts.disabledRules, context, onError: (ruleId) => warnings.push({ code: "rule.crashed", file: rel, detail: ruleId }) }));
     }
+  }
+
+  // registry settings and manifests no parser reads, read for where packages come from (U-20, informational)
+  for (const f of walked.files) {
+    if (!isRegistryConfigFile(f.rel)) continue;
+    if (!(await pacer.tick())) break;
+    const text = read(f.rel);
+    if (text !== null) warnings.push(...registryConfigNotes(f.rel, text));
   }
 
   try {
@@ -529,27 +629,40 @@ export async function scanPath(root: string, opts: ScanOptions = {}): Promise<Sc
       const row = u.row ?? unreadDependencyFile(u.rel);
       if (u.text === undefined && row?.support === "conditional" && row.name !== "bun.lockb" && !u.row) u.text = read(u.rel);
     }
-    warnings.push(...unreadWarnings(unread, walked.files, parsed, read));
+    warnings.push(...unreadWarnings(unread, walked.files, parsed, read, makeDirLister(real)));
   } catch (e) {
     warnings.push({ code: "scan.merge_failed", detail: reasonOf(e) });
   }
 
   // a local folder outside the root is resolved by a lockfile of the same ecosystem next to or above the manifest
   // (npm, Cargo, Poetry, uv, Pipenv, PDM lock what local packages need) that lists packages (an empty one does not,
-  // U-12); without one its dependencies are unseen
-  const lockDirs = new Set(parsed.filter((p) => p.def.role === "lock" && p.comps.some((c) => c.kind === "package")).map((p) => `${p.def.ecosystem}\u0000${p.dir}`));
+  // U-12) and names that folder (U-13: its path, or for Cargo the crate's name); without one its dependencies are unseen
+  const lockRels = new Map<string, string[]>();
+  for (const p of parsed) {
+    if (p.def.role !== "lock" || !p.comps.some((c) => c.kind === "package")) continue;
+    const k = `${p.def.ecosystem}\u0000${p.dir}`;
+    lockRels.set(k, [...(lockRels.get(k) ?? []), p.rel]);
+  }
+  const lockText = new Map<string, string | null>();
+  const textOf = (rel: string) => {
+    if (!lockText.has(rel)) lockText.set(rel, read(rel));
+    return lockText.get(rel) ?? null;
+  };
   for (const o of outside) {
     let d: string | null = o.dir;
-    // pip never reads a lockfile: a folder outside the root named in a requirements file is always unseen (U-12)
-    if (o.w.file && findParser(o.w.file)?.id === "pypi.requirements") {
+    // pip never reads a lockfile: a folder outside the root named in a requirements file is always unseen (U-12);
+    // a module of a go.work or a build of settings.gradle has its own go.mod or lockfile, never the one next to it
+    if (o.w.file && NEVER_COVERED_OUTSIDE.has(findParser(o.w.file)?.id ?? "")) {
       warnings.push(o.w);
       continue;
     }
-    let covered = false;
-    while (d !== null && !covered) {
-      covered = lockDirs.has(`${o.ecosystem}\u0000${d}`);
+    const targets = outsideRefsOf(o.w);
+    const locks: string[] = [];
+    while (d !== null) {
+      locks.push(...(lockRels.get(`${o.ecosystem}\u0000${d}`) ?? []));
       d = parentDir(d);
     }
+    const covered = !!targets?.length && targets.every((t) => locks.some((l) => lockNamesFolder(textOf(l), dirname(l), t, o.ecosystem)));
     if (!covered) warnings.push(o.w);
   }
 
@@ -574,11 +687,28 @@ export async function scanPath(root: string, opts: ScanOptions = {}): Promise<Sc
     configHits,
     warnings: capWarnings(warnings),
     files: [...readFiles].sort(),
+    fingerprints: Object.fromEntries([...readFiles].filter((f) => prints[f] !== undefined).map((f) => [f, prints[f]!])),
     ecosystems: [...ecosystems].sort(),
     durationMs: Math.round(performance.now() - t0),
     dirs: dirs.list,
     dirsTruncated: dirs.truncated,
   };
+}
+
+/**
+ * The root right after it was resolved, through an open handle (S-13): the folder the handle points to must be the
+ * one resolveRoot checked. Throws scan.path_refused (reason path_changed), path.not_local or scan.path_missing.
+ * pin: keep the handle open until close() (Windows: the root and the folders above it cannot be renamed meanwhile).
+ */
+export function verifyRoot(real: string, opts: { pin?: boolean } = {}): VerifiedDir {
+  try {
+    return openVerifiedDir(real, opts);
+  } catch (e) {
+    const code = e instanceof CzujkaError ? e.code : "";
+    if (code === "path.not_local") throw e;
+    if (code === "path.changed") throw new CzujkaError("scan.path_refused", 400, { path: real, reason: "path_changed" });
+    throw new CzujkaError("scan.path_missing", 404, { path: real });
+  }
 }
 
 /** Most folders reported in ScanResult.dirs (the engine's freshness check, U-06). */
@@ -659,6 +789,18 @@ export async function checkConfigFile(file: string, content?: string, disabledRu
     throw e;
   }
   if (st.size > MAX_LOCKFILE_BYTES) throw new CzujkaError("file.too_large", 413, { path: file, size: st.size });
-  const text = decodeText(await readFile(real));
+  let bytes: Uint8Array;
+  try {
+    // S-13: read from a handle whose real path is the checked one
+    bytes = readVerifiedFile(real, MAX_LOCKFILE_BYTES);
+  } catch (e) {
+    const code = e instanceof CzujkaError ? e.code : "";
+    if (code === "path.not_local") throw e;
+    if (code === "file.too_large") throw new CzujkaError("file.too_large", 413, { path: file, size: (e as CzujkaError).data.size });
+    if (code === "path.changed") throw new CzujkaError("scan.path_refused", 400, { path: file, reason: "path_changed" });
+    if (code === "path.not_file") throw new CzujkaError("scan.path_refused", 400, { path: file, reason: "not_a_regular_file" });
+    throw new CzujkaError("scan.path_missing", 404, { path: file });
+  }
+  const text = decodeText(bytes);
   return runRules(name, text, { disabledRules, context: contextForFile(real), onError });
 }

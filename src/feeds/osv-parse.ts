@@ -1,12 +1,12 @@
 // OSV record -> rows. Pure functions, no database. Schema: https://ossf.github.io/osv-schema/
 
+import { shortenMalDetails } from "../core/advisory-text.ts";
 import { baseEcosystem, normalizeName, resolveEcosystem } from "../core/ecosystems.ts";
 import type { AdvisoryRow, AffectedRow, AliasRow, OsvRange, ReferenceRow, Severity } from "../core/types.ts";
 import { cvss3 } from "./cvss.ts";
 import { idFamily } from "./sources.ts";
 
 export const MAX_DETAILS = 20_000;
-const MAX_MAL_DETAILS = 1_200;
 export const MAX_SUMMARY = 500;
 /** ARCHITEKTURA §5.2: explicit versions are kept when no SEMVER/ECOSYSTEM range exists or the list is short. */
 export const MAX_VERSIONS_WITH_RANGES = 500;
@@ -263,7 +263,7 @@ export function parseOsv(rec: unknown): ParsedOsv | null {
   const detailsRaw = str(rec.details);
   // Malicious-package reports repeat the same boilerplate hundreds of thousands of times; a short excerpt
   // is enough (the link leads to the full text) and keeps the database and its full-text index small.
-  const details = detailsRaw ? detailsRaw.slice(0, id.startsWith("MAL-") ? MAX_MAL_DETAILS : MAX_DETAILS) : null;
+  const details = detailsRaw ? (id.startsWith("MAL-") ? shortenMalDetails(id, detailsRaw.slice(0, MAX_DETAILS)) : detailsRaw.slice(0, MAX_DETAILS)) : null;
   let summary = str(rec.summary);
   if (!summary && details) summary = firstSentence(details);
   if (summary && summary.length > MAX_SUMMARY) summary = summary.slice(0, MAX_SUMMARY);

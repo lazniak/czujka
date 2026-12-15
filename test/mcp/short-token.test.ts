@@ -8,7 +8,7 @@ const quoted = (s: string | null) => typeof s === "string" && s.startsWith(UNTRU
 
 test("plain short names stay bare", () => {
   for (const s of ["package-lock.json", "requirements-dev.txt", ".github/workflows/ci.yml", "sub/package-lock.json"]) expect(shapePath(s)).toBe(s);
-  for (const s of ["Mono", "hexart-video-edit", "czujka"]) expect(shapeLabel(s)).toBe(s);
+  for (const s of ["Mono", "acme-video-edit", "czujka"]) expect(shapeLabel(s)).toBe(s);
   expect(shapeNameText("npm", "@types/node")).toBe("@types/node");
   expect(shapeVersion("1.0.0-beta.1+build.5")).toBe("1.0.0-beta.1+build.5");
   expect(shapeActor("mcp:claude-code")).toBe("mcp:claude-code");

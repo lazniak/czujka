@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { loadFactor } from "../timing.ts";
 import { addAdvisory, addEol, addEpss, addKev, comp, DAY, harness, range, seedLodash, type Harness } from "./helpers.ts";
 
 let h: Harness;
@@ -136,7 +137,8 @@ describe("scan and match", () => {
     h = harness();
     const p = h.engine.registerProject({ path: h.mkProjectDir("x1"), guidelines: { exclude: ["fixtures/**"], disabledRules: ["docker.user_root"] } }, "cli");
     await h.engine.scanProject(p.id, "cli");
-    expect(h.scanner.lastOpts).toEqual({ exclude: ["fixtures/**"], disabledRules: ["docker.user_root"] });
+    // signal: engine.stop() ends a running scan (the scanner terminates its worker, U-22)
+    expect(h.scanner.lastOpts).toEqual({ exclude: ["fixtures/**"], disabledRules: ["docker.user_root"], onProgress: expect.any(Function), signal: expect.any(AbortSignal) });
     h.scanner.scanPath = async () => {
       throw Object.assign(new Error("x"), { code: "EACCES" });
     };
@@ -226,12 +228,23 @@ describe("rematch", () => {
     const { p } = await scanWith([comp("lodash", "4.17.20")]);
     h.engine.start();
     addKev(h.db, "CVE-2021-23337");
-    h.bus.emit("feed.finished", { feedId: "kev", outcome: "updated", records: 1, added: 1, changed: 0, removed: 0, bytes: 1, durationMs: 1, touchedAdvisories: ["CVE-2021-23337"] });
+    h.bus.emit("feed.finished", { feedId: "kev", outcome: "updated", records: 1, added: 1, changed: 0, removed: 0, bytes: 1, durationMs: 1, touchedAdvisories: ["CVE-2021-23337"], touchedTruncated: false });
     h.internal().flushRematch();
     expect(h.engine.listFindings({ projectId: p.id }).items[0]!.priority).toBe("P1");
-    h.bus.emit("feed.finished", { feedId: "osv:npm", outcome: "error", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 1, errorCode: "net.timeout", touchedAdvisories: [] });
-    h.bus.emit("feed.finished", { feedId: "osv:npm", outcome: "error", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 1, errorCode: "net.timeout", touchedAdvisories: [] });
+    h.bus.emit("feed.finished", { feedId: "osv:npm", outcome: "error", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 1, errorCode: "net.timeout", touchedAdvisories: [], touchedTruncated: false });
+    h.bus.emit("feed.finished", { feedId: "osv:npm", outcome: "error", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 1, errorCode: "net.timeout", touchedAdvisories: [], touchedTruncated: false });
     expect(h.engine.listNotifications().filter((n) => n.code === "feed.failed")).toHaveLength(1);
+  });
+
+  test("db.restored (rollback of a data update) re-matches every project, even with autoRescan off", async () => {
+    h = harness({ "scan.autoRescan": false });
+    seedLodash(h.db);
+    const { p } = await scanWith([comp("lodash", "4.17.20")]);
+    h.engine.start();
+    addKev(h.db, "CVE-2021-23337");
+    h.bus.emit("db.restored", { snapshotId: "1-0a0b0c0d", createdAt: 1, feeds: ["kev"], restoredRows: 1, advisories: 0, durationMs: 1 });
+    h.internal().flushRematch();
+    expect(h.engine.listFindings({ projectId: p.id }).items[0]!.priority).toBe("P1");
   });
 
   test("alias change does not churn the finding (key reuse)", async () => {
@@ -247,7 +260,9 @@ describe("rematch", () => {
   });
 });
 
-test("performance: 5000 components matched under 2 s", async () => {
+// Load independent: complexity is asserted as the ratio of the best runs at two sizes (4x the components must cost
+// about 4x, a quadratic matcher would cost 16x), and the absolute limit scales with a calibration measured right before.
+test("performance: 5000 components matched in linear time and under 2 s (scaled by machine load)", async () => {
   h = harness();
   const db = h.db;
   db.run("BEGIN");
@@ -263,18 +278,42 @@ test("performance: 5000 components matched under 2 s", async () => {
     if (i % 7 === 0) addEpss(db, `CVE-2026-${10000 + i}`, (i % 100) / 100);
   }
   db.run("COMMIT");
-  const comps = Array.from({ length: 5000 }, (_, i) => comp(`pkg-${i}`, `${i % 4}.5.0`, { dev: i % 5 === 0 }));
-  h.scanner.result = { ...h.scanner.result, components: comps };
-  const p = h.engine.registerProject({ path: h.mkProjectDir("big") }, "cli");
-  const t0 = performance.now();
-  const s = await h.engine.scanProject(p.id, "cli");
-  const scanMs = performance.now() - t0;
-  const t1 = performance.now();
-  h.engine.rematch(p.id);
-  const rematchMs = performance.now() - t1;
-  console.log(`[perf] scan(5000 comps, 20000 advisories, ${s.newFindings} findings): ${scanMs.toFixed(0)} ms, rematch: ${rematchMs.toFixed(0)} ms`);
-  expect(s.components).toBe(5000);
-  expect(s.newFindings).toBeGreaterThan(1000);
-  expect(scanMs).toBeLessThan(2000);
-  expect(rematchMs).toBeLessThan(2000);
-}, 30_000);
+  const SMALL = 1250;
+  const BIG = 5000;
+  const make = (n: number) => Array.from({ length: n }, (_, i) => comp(`pkg-${i}`, `${i % 4}.5.0`, { dev: i % 5 === 0 }));
+  let seq = 0;
+  /** Registers a fresh project with n components; the best of several scans and rematches is the least disturbed one. */
+  const measure = async (n: number, runs: number) => {
+    const comps = make(n);
+    let scanMs = Infinity;
+    let rematchMs = Infinity;
+    let last!: Awaited<ReturnType<typeof h.engine.scanProject>>;
+    for (let r = 0; r < runs; r++) {
+      h.scanner.result = { ...h.scanner.result, components: comps };
+      const p = h.engine.registerProject({ path: h.mkProjectDir(`perf-${n}-${seq++}`) }, "cli");
+      const t0 = performance.now();
+      last = await h.engine.scanProject(p.id, "cli");
+      scanMs = Math.min(scanMs, performance.now() - t0);
+      const t1 = performance.now();
+      h.engine.rematch(p.id);
+      rematchMs = Math.min(rematchMs, performance.now() - t1);
+    }
+    return { scanMs, rematchMs, last };
+  };
+  await measure(SMALL, 1); // warm up (JIT, statement cache)
+  const factor = loadFactor();
+  const small = await measure(SMALL, 3);
+  const big = await measure(BIG, 3);
+  const scanRatio = big.scanMs / small.scanMs;
+  const rematchRatio = big.rematchMs / small.rematchMs;
+  console.log(
+    `[perf] load factor ${factor.toFixed(2)}; scan(${BIG} comps, 20000 advisories, ${big.last.newFindings} findings): ${big.scanMs.toFixed(0)} ms (${SMALL}: ${small.scanMs.toFixed(0)} ms, x${scanRatio.toFixed(1)}), rematch: ${big.rematchMs.toFixed(0)} ms (x${rematchRatio.toFixed(1)})`,
+  );
+  expect(big.last.components).toBe(BIG);
+  expect(big.last.newFindings).toBeGreaterThan(1000);
+  // 4x the components: linear gives about 4, n log n a little more, quadratic 16
+  expect(scanRatio).toBeLessThan(9);
+  expect(rematchRatio).toBeLessThan(9);
+  expect(big.scanMs).toBeLessThan(2000 * factor);
+  expect(big.rematchMs).toBeLessThan(2000 * factor);
+}, 300_000); // only a hang guard: seeding alone takes minutes on a saturated machine

@@ -61,6 +61,22 @@ export function wantsFile(relPath: string, size: number): boolean {
   return RULES.some((r) => r.files(f));
 }
 
+/**
+ * V-04: what a file too big for the rules would have been for them, size aside: "config" when a deployment area reads
+ * it by name (Dockerfile, compose, workflow, nginx, sshd, Terraform, pip settings), "k8s" when only the Kubernetes
+ * rules would (any YAML: the content decides), "other" for the rest (secrets and general rules); null when no rule
+ * reads it at any size. probed: a file found by the probe of a skipped folder, where only deployment areas read.
+ */
+export function oversizedRuleFile(relPath: string, probed = false): "config" | "k8s" | "other" | null {
+  if (typeof relPath !== "string" || relPath === "") return null;
+  const f = fileInfo(relPath);
+  if (/\.min\.(?:js|mjs|cjs|css)$/.test(f.base) || f.ext === ".map") return null;
+  const areas = new Set(RULES.filter((r) => r.files(f)).map((r) => r.area));
+  if ([...areas].some((a) => CONFIG_AREAS.has(a) && a !== "k8s")) return "config";
+  if (areas.has("k8s")) return "k8s";
+  return areas.size > 0 && !probed ? "other" : null;
+}
+
 /** Areas whose rules read configuration files by name (not every source file): read also in skipped folders (U-19). */
 const CONFIG_AREAS = new Set(["actions", "compose", "docker", "k8s", "nginx", "ssh", "terraform", "python"]);
 

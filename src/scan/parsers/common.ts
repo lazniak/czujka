@@ -163,21 +163,52 @@ export class Unresolved {
   unnamed = 0;
   outside = 0;
   readonly refs: ProjectRef[] = [];
+  /** Where each outside folder is, as the manifest wrote it (at most MAX_OUTSIDE_REFS; more: none is known). */
+  readonly outsideRefs: OutsideRef[] = [];
 
-  /** A local folder dependency declared in a manifest in `fromDir`; `files` are the manifests to look for there. */
-  local(fromDir: string, target: string, files: readonly string[]): void {
+  /**
+   * A local folder dependency declared in a manifest in `fromDir`; `files` are the manifests to look for there. `name`
+   * is the package name the manifest gives it (Cargo: the lockfile records a path crate by name only).
+   */
+  local(fromDir: string, target: string, files: readonly string[], name?: string): void {
     const dir = localTarget(fromDir, target);
-    if (dir === null) this.outside++;
+    if (dir === null) this.outsideAt(fromDir, target, name);
     else this.refs.push({ dir, files });
   }
 
-  /** manifest.partial warnings for `rel` (the scan drops "outside:" ones when a lockfile next to or above covers them). */
+  /** One folder outside the root (a local dependency or a workspace member), counted and remembered. */
+  outsideAt(fromDir: string, target: string, name?: string): void {
+    this.outside++;
+    if (this.outsideRefs.length < MAX_OUTSIDE_REFS) this.outsideRefs.push(name ? { from: fromDir, target, name } : { from: fromDir, target });
+  }
+
+  /** manifest.partial warnings for `rel` (the scan drops "outside:" ones when a lockfile next to or above names them). */
   warnings(rel: string): ScanWarning[] {
     const w: ScanWarning[] = [];
     if (this.unnamed) w.push({ code: "manifest.partial", file: rel, detail: `unnamed:${this.unnamed}` });
-    if (this.outside) w.push({ code: "manifest.partial", file: rel, detail: `outside:${this.outside}` });
+    if (this.outside) {
+      const o: ScanWarning = { code: "manifest.partial", file: rel, detail: `outside:${this.outside}` };
+      if (this.outsideRefs.length === this.outside) OUTSIDE_REFS.set(o, [...this.outsideRefs]);
+      w.push(o);
+    }
     return w;
   }
+}
+
+/** A local folder outside the scan root: the manifest's folder (relative to the root), the path as written, a name. */
+export interface OutsideRef {
+  from: string;
+  target: string;
+  name?: string;
+}
+
+const MAX_OUTSIDE_REFS = 200;
+/** The folders behind a manifest.partial "outside:" warning (kept off the warning itself, which is stored as is). */
+const OUTSIDE_REFS = new WeakMap<ScanWarning, readonly OutsideRef[]>();
+
+/** The outside folders an "outside:" warning counts, or undefined when they are not all known (U-13). */
+export function outsideRefsOf(w: ScanWarning): readonly OutsideRef[] | undefined {
+  return OUTSIDE_REFS.get(w);
 }
 
 export function strOf(v: unknown): string | null {

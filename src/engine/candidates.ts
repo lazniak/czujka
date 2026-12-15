@@ -46,10 +46,28 @@ export function canonicalEcosystem(eco: string): string {
   return i < 0 ? info.id : info.id + eco.slice(i).trim();
 }
 
+/** Runs a step generator to its end in one go (the synchronous form of the *Steps functions). */
+export function drain<T>(gen: Generator<void, T>): T {
+  for (;;) {
+    const r = gen.next();
+    if (r.done) return r.value;
+  }
+}
+
+/** How many items a *Steps generator handles between two yields. */
+export const STEP_ITEMS = 500;
+
 /** Normalises scanner output and merges duplicates (same package, version and file). */
 export function normalizeComponents(list: Component[]): Component[] {
+  return drain(normalizeComponentsSteps(list));
+}
+
+/** normalizeComponents in small units (a yield every STEP_ITEMS items), so a huge lockfile never holds the event loop (V-03). */
+export function* normalizeComponentsSteps(list: Component[]): Generator<void, Component[]> {
   const out = new Map<string, Component>();
+  let n = 0;
   for (const c of list) {
+    if (++n % STEP_ITEMS === 0) yield;
     if (!c || typeof c.name !== "string" || !c.name.trim() || typeof c.ecosystem !== "string") continue;
     const ecosystem = canonicalEcosystem(c.ecosystem);
     const name = normalizeName(ecosystem, c.name).slice(0, 500);
@@ -216,18 +234,26 @@ export function* warmMatches(comps: Component[], t: CandidateTools): Generator<v
 }
 
 export function buildCandidates(comps: Array<Component & { id?: number }>, configHits: ConfigHit[] | null, t: CandidateTools): Candidate[] {
+  return drain(buildCandidatesSteps(comps, configHits, t));
+}
+
+/** buildCandidates in small units (a yield every STEP_ITEMS components or groups), same result (V-03). */
+export function* buildCandidatesSteps(comps: Array<Component & { id?: number }>, configHits: ConfigHit[] | null, t: CandidateTools): Generator<void, Candidate[]> {
   const out: Candidate[] = [];
   // one end-of-life finding per product cycle, however many files mention it (Dockerfile image, .nvmrc, engines…)
   const eolSeen = new Map<string, Candidate>();
   // merge rows of the same package version found in several files
   const groups = new Map<string, Array<Component>>();
+  let n = 0;
   for (const c of comps) {
+    if (++n % STEP_ITEMS === 0) yield;
     const k = `${c.ecosystem}\u0000${c.name}\u0000${c.version ?? ""}`;
     let g = groups.get(k);
     if (!g) groups.set(k, (g = []));
     g.push(c);
   }
   for (const list of groups.values()) {
+    if (++n % STEP_ITEMS === 0) yield;
     list.sort((a, b) => Number(b.direct) - Number(a.direct) || Number(a.dev) - Number(b.dev) || a.sourceFile.localeCompare(b.sourceFile));
     const first = list[0]!;
     const files = [...new Set(list.map((c) => c.sourceFile))].sort().slice(0, 20);

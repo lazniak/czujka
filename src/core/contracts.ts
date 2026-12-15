@@ -7,6 +7,7 @@ import type { Logger } from "./log.ts";
 import type { Paths } from "./paths.ts";
 import type { SchemeId } from "./ecosystems.ts";
 import type {
+  CveData,
   AdvisoryRow,
   AffectedRow,
   AliasRow,
@@ -23,11 +24,13 @@ import type {
   FeedInfo,
   FeedUpdateResult,
   Finding,
+  FindingFixReason,
   FindingKind,
   FindingStatus,
   Guidelines,
   InventoryResult,
   KevRow,
+  LookalikeNote,
   NotificationRow,
   OsvRange,
   Overview,
@@ -66,8 +69,12 @@ export interface Core {
  */
 export interface Outbound {
   fetch(url: string, opts?: { headers?: Record<string, string>; method?: "GET" | "HEAD"; maxBytes?: number; signal?: AbortSignal; sourceId: string }): Promise<Response>;
-  /** Streams the body to a file in the cache (atomic: .tmp + rename), returns size and SHA-256. */
-  download(url: string, destFile: string, opts: { headers?: Record<string, string>; maxBytes?: number; signal?: AbortSignal; sourceId: string; onProgress?: (done: number, total: number | null) => void }): Promise<{ status: number; bytes: number; sha256: string; etag: string | null; lastModified: string | null }>;
+  /**
+   * Streams the body to a file in the cache (atomic: .tmp + rename), returns size and SHA-256. checkFile (U-11) is
+   * called with the open descriptor of the .tmp file right after it is created and again before the rename; a throw
+   * (CzujkaError) stops the download and removes the file.
+   */
+  download(url: string, destFile: string, opts: { headers?: Record<string, string>; maxBytes?: number; signal?: AbortSignal; sourceId: string; onProgress?: (done: number, total: number | null) => void; checkFile?: (fd: number, path: string) => void }): Promise<{ status: number; bytes: number; sha256: string; etag: string | null; lastModified: string | null }>;
   allowedHosts(): string[];
 }
 
@@ -91,7 +98,45 @@ export interface FeedsModule {
   /** Cache folder size and cleanup (LRU, limits from settings). */
   cacheInfo(): { dir: string; bytes: number; files: number; maxBytes: number };
   cleanCache(opts?: { all?: boolean }): { removedFiles: number; freedBytes: number };
+  /** Undo snapshots of the public data taken before update batches that changed it (newest first). */
+  snapshots(): DbSnapshots;
+  /**
+   * Puts the public data back to the state before the newest recorded update batch (private tables untouched).
+   * Only a person's command (panel, CLI) may call it, never MCP. Rejects with feeds.busy while feeds run and
+   * db.no_snapshot when no snapshot applies to the current data.
+   */
+  rollback(opts: { actor: string }): Promise<DbRollbackResult>;
   outbound: Outbound;
+}
+
+export interface DbSnapshot {
+  id: string;
+  createdAt: number;
+  /** Feeds whose update this snapshot can undo. */
+  feeds: string[];
+  /** Rows recorded (old images and added keys). */
+  rows: number;
+  bytes: number;
+  /** True for the one snapshot a rollback would apply now. */
+  applicable: boolean;
+}
+
+export interface DbSnapshots {
+  dir: string;
+  bytes: number;
+  keep: number;
+  maxBytes: number;
+  maxAgeDays: number;
+  items: DbSnapshot[];
+}
+
+export interface DbRollbackResult {
+  snapshotId: string;
+  createdAt: number;
+  feeds: string[];
+  restoredRows: number;
+  advisories: number;
+  durationMs: number;
 }
 
 // ================================================================ scanner  (src/scan, factory: createScanner)
@@ -116,7 +161,10 @@ export interface AffectedCheck {
 
 export interface ScannerModule {
   /** Walks a folder and reads manifests, lockfiles and config files. Read-only. Never executes project code. */
-  scanPath(root: string, opts?: { exclude?: string[]; disabledRules?: string[]; signal?: AbortSignal }): Promise<ScanResult>;
+  scanPath(
+    root: string,
+    opts?: { exclude?: string[]; disabledRules?: string[]; signal?: AbortSignal; onProgress?: (phase: "walk" | "files", done: number, total: number | null) => void },
+  ): Promise<ScanResult>;
   /** Config rules on one file. content is optional (else the file is read). */
   /** onError: called with the id of each rule that crashed or ran out of budget on this file (U-26). */
   checkConfig(file: string, content?: string, onError?: (ruleId: string) => void): Promise<ConfigHit[]>;
@@ -177,6 +225,13 @@ export interface AdvisoryDetail extends AdvisoryRow {
   local: Array<{ projectId: string; projectName: string; component: Component; findingId: number | null; status: FindingStatus | null }>;
   /** Licence and origin of the record, for the footer. */
   origin: { sourceId: string; feedId: string; licence: string; licenceUrl: string };
+  /** CVE-level data of the optional NVD and CVE List feeds for the CVE ids of this record (empty when they are off). */
+  cveData?: CveData[];
+  /**
+   * Fields of this answer filled from cveData because the record itself has none, with the feed that gave them
+   * ("cvelist" or "nvd"). The record's own values always win.
+   */
+  enriched?: Partial<Record<"severity" | "cvss" | "cwe", string>>;
 }
 
 export interface FindingQuery {
@@ -184,6 +239,8 @@ export interface FindingQuery {
   status?: FindingStatus[];
   priority?: Priority[];
   kind?: FindingKind[];
+  /** Only fixed findings closed for one of these reasons (e.g. ["advisory.withdrawn"]). */
+  fixReason?: FindingFixReason[];
   q?: string;
   overdue?: boolean;
   sort?: "priority" | "due" | "firstSeen" | "severity";
@@ -228,6 +285,18 @@ export interface ScanSummary {
   /** Feeds switched on because of this scan (their data may still be downloading). */
   enabledFeeds: string[];
   durationMs: number;
+  /**
+   * Composite gate (T-01, U-01; src/engine/composite.ts compositeSummary): set by REST POST /projects/:id/scan and
+   * czujka scan, where blocked and blockReasons then include the registered projects around and inside this one
+   * (project.enclosing, project.nested, project.enclosing_stale, project.nested_stale). engine.scanProject itself
+   * returns the project's own gate and leaves these out.
+   */
+  ownBlocked?: boolean;
+  ownBlockReasons?: string[];
+  related?: Array<{ id: string; name: string; path: string | null; relation: "contains" | "inside"; blocked: boolean; stale: boolean; blockReasons: string[] }>;
+  relatedTotal?: number;
+  /** How many related projects were scanned again in the same call, and how many of those rescans failed. */
+  rescanned?: { enclosing: number; inside: number; failed: number };
 }
 
 export interface Stats {
@@ -242,9 +311,15 @@ export type RiskVia = "mcp" | "panel" | "cli";
 
 export interface EngineModule {
   overview(): Overview;
+  /** Work orders ("Zleć wdrożenie"); absent in test doubles. */
+  orders?: import("../engine/orders.ts").OrdersApi;
 
   // projects
-  listProjects(): ProjectStatus[];
+  /**
+   * opts.stale: fill ProjectStatus.stale for repository projects within a time budget (true / false, null = not
+   * checked this time); without it stale is left out (cheap: MCP and the engine call this often).
+   */
+  listProjects(opts?: { stale?: boolean }): ProjectStatus[];
   getProject(idOrPath: string): ProjectStatus;
   /**
    * T-01: the stored state of a repository project may differ from its files now (never scanned, a file it read or
@@ -291,8 +366,8 @@ export interface EngineModule {
   checkTechnology(name: string, version: string | null): TechCheck;
   searchAdvisories(q: AdvisorySearch): Page<AdvisoryListItem>;
   getAdvisory(idOrAlias: string): AdvisoryDetail | null;
-  /** All advisories of one package with affected ranges, newest first. */
-  packageHistory(ecosystem: string, name: string): { ecosystem: string; name: string; registryUrl: string | null; advisories: Array<AdvisoryListItem & { ranges: string[]; fixed: string[] }>; usedBy: Array<{ projectId: string; projectName: string; version: string | null }> };
+  /** All advisories of one package with affected ranges, newest first; lookalike: its typosquatting hint (check_packages note name.lookalike), null when none. */
+  packageHistory(ecosystem: string, name: string): { ecosystem: string; name: string; registryUrl: string | null; advisories: Array<AdvisoryListItem & { ranges: string[]; fixed: string[] }>; usedBy: Array<{ projectId: string; projectName: string; version: string | null }>; lookalike?: LookalikeNote | null };
   stats(): Stats;
 
   // notifications and audit

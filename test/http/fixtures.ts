@@ -177,6 +177,9 @@ export function makeFixture(): Fixture {
         hits: Array.from({ length: n }, (_, i) => ({ advisoryId: `GHSA-aaaa-bbbb-cc${String(i).padStart(2, "0")}`, aliases: ["CVE-2021-23337"], summary: HOSTILE + " ".repeat(10) + "x".repeat(3000), severity: "high" as const, cvssScore: 7.4, malicious: false, kev: i === 0, epss: 0.6, fixedVersion: "4.17.21", confidence: "confirmed" as const, links: ["https://github.com/advisories/GHSA-aaaa-bbbb-cccc", "http://insecure.example/x"] })),
       };
     }
+    // typosquatting hints (lookalike.ts): a public well-known name, and one known only from a private namespace
+    if (q.name === "crossenv") return { ...base, notes: ["name.lookalike:cross-env"], lookalike: { name: "cross-env", rule: "separator", distance: 0, sources: ["advisories"], privateName: false }, verdict: "clean", severity: "unknown", safeVersion: null, hits: [] };
+    if (q.name === "@acmee/billing-core") return { ...base, notes: ["name.lookalike:@acme/billing-core"], lookalike: { name: "@acme/billing-core", rule: "edit", distance: 1, sources: ["projects"], privateName: true }, verdict: "clean", severity: "unknown", safeVersion: null, hits: [] };
     return { ...base, verdict: "clean", severity: "unknown", safeVersion: null, hits: [] };
   };
 
@@ -200,7 +203,7 @@ export function makeFixture(): Fixture {
         light: "alert",
         open: { P1: 1, P2: 1, P3: 0, P4: 1 },
         overdue: 0,
-        projects: [...projects.values()].map((p) => ({ id: p.id, name: p.name, path: p.path, kind: p.kind, lastScanAt: p.lastScanAt, light: "alert" as const, open: P0, overdue: 0, components: 42, blocked: false })),
+        projects: [...projects.values()].map((p) => ({ id: p.id, name: p.name, path: p.path, kind: p.kind, lastScanAt: p.lastScanAt, light: "alert" as const, open: P0, overdue: 0, components: 42, blocked: false, stale: false })),
         feeds: { total: 3, ok: 2, error: 1, stale: 0, oldestSuccessAt: clock.t - 7_200_000, advisories: 1000, kev: 10 },
         selfcheck: { status: "pass", at: clock.t, failed: 0 },
         unreadNotifications: 0,
@@ -293,16 +296,16 @@ export function makeFixture(): Fixture {
   };
 
   const feedList: FeedInfo[] = [
-    { id: "osv:npm", sourceId: "osv", label: "npm", enabled: true, enabledBy: "default", url: "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip", status: "ok", records: 1000, bytes: 1, sha256: null, lastAttemptAt: clock.t, lastSuccessAt: clock.t - 7_200_000, lastChangedAt: null, nextDueAt: null, errorCode: null, errorDetail: null, intervalMinutes: 360 },
-    { id: "kev", sourceId: "kev", label: "KEV", enabled: true, enabledBy: "default", url: "https://www.cisa.gov/x.json", status: "error", records: 10, bytes: 1, sha256: null, lastAttemptAt: clock.t, lastSuccessAt: clock.t - 3_600_000, lastChangedAt: null, nextDueAt: null, errorCode: "feed.http_error", errorDetail: HOSTILE, intervalMinutes: 360 },
-    { id: "osv:PyPI", sourceId: "osv", label: "PyPI", enabled: false, enabledBy: null, url: "https://x", status: "disabled", records: 0, bytes: null, sha256: null, lastAttemptAt: null, lastSuccessAt: null, lastChangedAt: null, nextDueAt: null, errorCode: null, errorDetail: null, intervalMinutes: 360 },
+    { id: "osv:npm", sourceId: "osv", label: "npm", enabled: true, enabledBy: "default", url: "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip", status: "ok", records: 1000, bytes: 1, sha256: null, lastAttemptAt: clock.t, lastSuccessAt: clock.t - 7_200_000, lastChangedAt: null, nextDueAt: null, errorCode: null, errorDetail: null, intervalMinutes: 360, touchedTruncated: false },
+    { id: "kev", sourceId: "kev", label: "KEV", enabled: true, enabledBy: "default", url: "https://www.cisa.gov/x.json", status: "error", records: 10, bytes: 1, sha256: null, lastAttemptAt: clock.t, lastSuccessAt: clock.t - 3_600_000, lastChangedAt: null, nextDueAt: null, errorCode: "feed.http_error", errorDetail: HOSTILE, intervalMinutes: 360, touchedTruncated: false },
+    { id: "osv:PyPI", sourceId: "osv", label: "PyPI", enabled: false, enabledBy: null, url: "https://x", status: "disabled", records: 0, bytes: null, sha256: null, lastAttemptAt: null, lastSuccessAt: null, lastChangedAt: null, nextDueAt: null, errorCode: null, errorDetail: null, intervalMinutes: 360, touchedTruncated: false },
   ];
   const feeds: FeedsModule = {
     sources: () => [],
     list: () => feedList,
     update: async (id) => {
       calls.push(`feeds.update:${id}`);
-      return { feedId: id, outcome: "unchanged", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 1, touchedAdvisories: [] };
+      return { feedId: id, outcome: "unchanged", records: 0, added: 0, changed: 0, removed: 0, bytes: 0, durationMs: 1, touchedAdvisories: [], touchedTruncated: false };
     },
     updateAll: async () => {
       calls.push("feeds.updateAll");
@@ -315,6 +318,18 @@ export function makeFixture(): Fixture {
     isBusy: () => false,
     cacheInfo: () => ({ dir: join(home, "cache"), bytes: 0, files: 0, maxBytes: 1 }),
     cleanCache: () => ({ removedFiles: 0, freedBytes: 0 }),
+    snapshots: () => ({
+      dir: join(home, "data", "snapshots"),
+      bytes: 2048,
+      keep: 2,
+      maxBytes: 268_435_456,
+      maxAgeDays: 30,
+      items: [{ id: "1765400000000-0a1b2c3d", createdAt: clock.t - 3_600_000, feeds: ["kev"], rows: 3, bytes: 2048, applicable: true }],
+    }),
+    rollback: async (o) => {
+      calls.push(`feeds.rollback:${o.actor}`);
+      return { snapshotId: "1765400000000-0a1b2c3d", createdAt: clock.t - 3_600_000, feeds: ["kev"], restoredRows: 3, advisories: 0, durationMs: 5 };
+    },
     outbound: { fetch: notImpl("outbound.fetch") as never, download: notImpl("outbound.download") as never, allowedHosts: () => [] },
   };
 

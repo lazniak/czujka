@@ -480,6 +480,27 @@ export const PROBES: readonly Probe[] = [
 ];
 
 /** Resolves a program on PATH (own search, see resolveProgram). On Windows, script shims (.cmd/.bat/.ps1) are refused. */
+/** Folders of the operating system's own programs on Linux and macOS (U-29: never PATH for those). */
+export const SYSTEM_PROGRAM_DIRS: readonly string[] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/**
+ * U-29: dpkg-query, rpm and sw_vers come from the system folders only, never from PATH (a folder in PATH may be the
+ * user's or a project's). The first executable regular file in dirs wins; none found is null (not run).
+ */
+export function systemProgram(exe: string, dirs: readonly string[] = SYSTEM_PROGRAM_DIRS, stat: (p: string) => { isFile(): boolean; mode: number } = statSync): string | null {
+  if (!/^[A-Za-z0-9_.-]+$/.test(exe)) return null;
+  for (const dir of dirs) {
+    const full = `${dir}/${exe}`;
+    try {
+      const st = stat(full);
+      if (st.isFile() && (st.mode & 0o111) !== 0) return full;
+    } catch {
+      // not here
+    }
+  }
+  return null;
+}
+
 function which(exe: string): string | null {
   try {
     return resolveProgram(exe);
@@ -633,13 +654,70 @@ export function regExe(): string {
   return join(root, "System32", "reg.exe");
 }
 
-/** Windows edition, version and end-of-life cycle id as used by endoflife.date ("11-24h2-w"). */
+/** Windows client builds to their feature update (endoflife.date cycles "10-22h2", "11-24h2-w"). */
+const WINDOWS_CLIENT_BUILDS: Readonly<Record<number, string>> = {
+  10240: "1507", 10586: "1511", 14393: "1607", 15063: "1703", 16299: "1709", 17134: "1803", 17763: "1809",
+  18362: "1903", 18363: "1909", 19041: "2004", 19042: "20h2", 19043: "21h1", 19044: "21h2", 19045: "22h2",
+  22000: "21h2", 22621: "22h2", 22631: "23h2", 26100: "24h2", 26200: "25h2", 26300: "26h2", 28000: "26h1",
+};
+/** Windows Server builds to endoflife.date windows-server cycles (LTSC by year, SAC and AC by version). */
+const WINDOWS_SERVER_BUILDS: Readonly<Record<number, string>> = {
+  9200: "2012", 9600: "2012-r2", 14393: "2016", 16299: "1709-sac", 17134: "1803-sac", 17763: "2019", 18362: "1903-sac",
+  18363: "1909-sac", 19041: "2004-sac", 19042: "20h2-sac", 20348: "2022", 25398: "23h2-ac", 26100: "2025",
+};
+/** Windows 10 feature updates that endoflife.date lists as one cycle for every edition (no -w or -e). */
+const WINDOWS_10_SINGLE = new Set(["1507", "1511", "1903", "2004", "21h1", "22h2"]);
+/** Feature updates with an IoT LTSC cycle of their own ("10-21h2-iot-lts", "11-24h2-iot-lts"). */
+const WINDOWS_IOT_LTSC = new Set(["10-21h2", "11-24h2"]);
+
+export interface WindowsFacts {
+  /** Build from the kernel version ("10.0.26100" -> 26100). */
+  build: number;
+  /** HKLM\...\CurrentVersion values: DisplayVersion (or ReleaseId), EditionID, ProductName, InstallationType. */
+  displayVersion?: string;
+  editionId?: string;
+  productName?: string;
+  installationType?: string;
+}
+
+/**
+ * The endoflife.date product and cycle of a Windows installation: "windows" with "11-24h2-w" (Home, Pro),
+ * "11-24h2-e" (Enterprise, Education, IoT Enterprise), "11-24h2-e-lts" or "11-24h2-iot-lts" (LTSC),
+ * "10-22h2" (Windows 10 updates listed once for all editions); "windows-server" with "2022", "2025", "23h2-ac".
+ * The build number decides the feature update (DisplayVersion only when the build is not in the table, e.g. a
+ * newer release); without either the cycle is the major version only ("11"), which matches no cycle.
+ */
+export function windowsCycle(f: WindowsFacts): { product: "windows" | "windows-server"; cycle: string; major: string } {
+  const edition = (f.editionId ?? "").trim();
+  const server = /^server/i.test(edition) || /^server/i.test((f.installationType ?? "").trim()) || /windows server/i.test(f.productName ?? "");
+  const display = (f.displayVersion ?? "").trim().toLowerCase();
+  const displayOk = /^(?:\d{4}|\d{2}h\d)$/.test(display) ? display : "";
+  if (server) {
+    const cycle = WINDOWS_SERVER_BUILDS[f.build] ?? (/windows server (\d{4}(?: r2)?)/i.exec(f.productName ?? "")?.[1]?.toLowerCase().replace(" ", "-") ?? (displayOk ? `${displayOk}-sac` : "server"));
+    return { product: "windows-server", cycle, major: "server" };
+  }
+  const major = f.build >= 22000 ? "11" : "10";
+  const version = WINDOWS_CLIENT_BUILDS[f.build] ?? displayOk;
+  if (!version) return { product: "windows", cycle: major, major };
+  const base = `${major}-${version}`;
+  // LTSC: EnterpriseS, EnterpriseSN, IoTEnterpriseS, IoTEnterpriseSK
+  if (/^(?:iot)?enterprises/i.test(edition)) {
+    const iot = /^iot/i.test(edition) && WINDOWS_IOT_LTSC.has(base);
+    return { product: "windows", cycle: `${base}-${iot ? "iot" : "e"}-lts`, major };
+  }
+  if (major === "10" && WINDOWS_10_SINGLE.has(version)) return { product: "windows", cycle: base, major };
+  const enterprise = /^(?:enterprise|education|iotenterprise)/i.test(edition);
+  return { product: "windows", cycle: `${base}-${enterprise ? "e" : "w"}`, major };
+}
+
+/** Windows edition, version and end-of-life cycle id as used by endoflife.date ("11-24h2-w"), see windowsCycle. */
 async function windowsOs(ctx: RunCtx, warnings: ScanWarning[], runReg = true): Promise<{ osName: string; osVersion: string; item: InventoryItem }> {
   const rel = release(); // "10.0.26100"
   const build = Number(rel.split(".")[2] ?? 0);
   let product = "";
   let display = "";
   let edition = "";
+  let installation = "";
   let ubr = "";
   const reg = regExe();
   if (runReg && existsSync(reg)) {
@@ -648,16 +726,15 @@ async function windowsOs(ctx: RunCtx, warnings: ScanWarning[], runReg = true): P
     product = v.get("ProductName") ?? "";
     display = v.get("DisplayVersion") ?? v.get("ReleaseId") ?? "";
     edition = v.get("EditionID") ?? "";
+    installation = v.get("InstallationType") ?? "";
     const u = v.get("UBR");
     if (u) ubr = String(Number.parseInt(u, 16) || u);
   } else if (runReg) warnings.push({ code: "inventory.registry_missing" });
-  const major = build >= 22000 ? "11" : "10";
+  const w = windowsCycle({ build, displayVersion: display, editionId: edition, productName: product, installationType: installation });
   // ProductName still says "Windows 10" on Windows 11
-  const osName = (product || `Windows ${major}`).replace(/^Windows 10/, `Windows ${major}`);
-  const ed = /enterprise|education|iot/i.test(edition) ? (/iot/i.test(edition) ? "iot" : "e") : "w";
-  const cycle = display ? `${major}-${display.toLowerCase()}-${ed}` : major;
+  const osName = w.product === "windows-server" ? product || "Windows Server" : (product || `Windows ${w.major}`).replace(/^Windows 10/, `Windows ${w.major}`);
   const osVersion = `${rel}${ubr ? "." + ubr : ""}${display ? ` (${display})` : ""}`;
-  return { osName, osVersion, item: { product: "windows", name: osName, version: cycle, kind: "os", via: "registry" } };
+  return { osName, osVersion, item: { product: w.product, name: osName, version: w.cycle, kind: "os", via: "registry" } };
 }
 
 async function installedApps(ctx: RunCtx, warnings: ScanWarning[]): Promise<InventoryItem[]> {
@@ -705,7 +782,7 @@ async function installedApps(ctx: RunCtx, warnings: ScanWarning[]): Promise<Inve
 
 async function linuxPackages(ctx: RunCtx & { noPrograms?: boolean }, warnings: ScanWarning[]): Promise<InventoryItem[]> {
   const items: InventoryItem[] = [];
-  const dpkg = ctx.noPrograms ? null : which("dpkg-query");
+  const dpkg = ctx.noPrograms ? null : systemProgram("dpkg-query");
   if (dpkg) {
     const r = await runFixed([dpkg, "-W", "-f=${Package}\t${Version}\t${Status}\n"], { timeoutMs: PACKAGES_TIMEOUT_MS, maxBytes: MAX_BIG_OUTPUT, ...ctx });
     for (const line of r.out.split("\n")) {
@@ -716,7 +793,7 @@ async function linuxPackages(ctx: RunCtx & { noPrograms?: boolean }, warnings: S
     }
     return items;
   }
-  const rpm = ctx.noPrograms ? null : which("rpm");
+  const rpm = ctx.noPrograms ? null : systemProgram("rpm");
   if (rpm) {
     const r = await runFixed([rpm, "-qa", "--qf", "%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n"], { timeoutMs: PACKAGES_TIMEOUT_MS, maxBytes: MAX_BIG_OUTPUT, ...ctx });
     for (const line of r.out.split("\n")) {
@@ -823,8 +900,8 @@ async function inventoryIn(ctx: RunCtx & { warnings: ScanWarning[]; noPrograms?:
       items.push({ product, name: rel.PRETTY_NAME ?? osName, version: osVersion || null, kind: "os", via: "os-release" });
       items.push({ product: "linux", name: "Linux kernel", version: release().split("-")[0] ?? null, kind: "os", via: "uname" });
     } else if (platform === "darwin" && !ctx.noPrograms) {
-      const sw = which("sw_vers") ?? "/usr/bin/sw_vers";
-      const r = await runFixed([sw, "-productVersion"], { timeoutMs: RUNTIME_TIMEOUT_MS, maxBytes: MAX_OUTPUT, ...ctx });
+      const sw = systemProgram("sw_vers");
+      const r = sw ? await runFixed([sw, "-productVersion"], { timeoutMs: RUNTIME_TIMEOUT_MS, maxBytes: MAX_OUTPUT, ...ctx }) : { out: "" };
       osName = "macOS";
       osVersion = r.out.trim().split(/\s+/)[0] ?? "";
       items.push({ product: "macos", name: "macOS", version: osVersion || null, kind: "os", via: "sw_vers" });

@@ -7,6 +7,7 @@ import { pageHead, sectionHead, sevLabel, kevChip, malChip, chip, extLink, link,
 import { fmtDate, fmtNumber } from "../lib/format.js";
 import { compareLoose } from "../lib/data.js";
 import { registryUrl } from "../lib/links.js";
+import { lookalikeLine } from "./packages.js";
 
 /** @param {import("../app.js").ViewCtx} ctx */
 export async function render(ctx) {
@@ -33,6 +34,8 @@ function view(d, ctx) {
     actions: [reg ? extLink(reg, t("pkgcard.registry")) : null, link("#/packages?eco=" + enc(d.ecosystem) + "&name=" + enc(d.name), t("pkgcard.check"), "hx-btn hx-btn--secondary hx-btn--sm")].filter(Boolean),
   });
 
+  const look = lookalikeLine(d.ecosystem, d.lookalike);
+
   const used = h(
     "section",
     { class: "section", "aria-labelledby": "pc-used" },
@@ -42,12 +45,13 @@ function view(d, ctx) {
       : h("p", { class: "muted", text: t("pkgcard.usedNone") }),
   );
 
-  if (!d.advisories.length) return h("div", { class: "stack stack--lg" }, head, used, emptyState({ title: t("pkgcard.clean"), text: t("pkgcard.cleanText") }));
+  if (!d.advisories.length) return h("div", { class: "stack stack--lg" }, head, look, used, emptyState({ title: t("pkgcard.clean"), text: t("pkgcard.cleanText") }));
 
   return h(
     "div",
     { class: "stack stack--lg" },
     head,
+    look,
     used,
     h("section", { class: "section", "aria-labelledby": "pc-axis" }, sectionHead(t("pkgcard.axis"), [], "pc-axis"), h("p", { class: "small muted", text: t("pkgcard.axisHelp") }), versionAxis(d)),
     h(

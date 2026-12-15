@@ -132,14 +132,19 @@ export function validateIgnoreInput(v: unknown, now: number, field = "body"): Ig
 
 // ---------------------------------------------------------------- guidelines
 
+/** Settings that loosen the gate and carry a review date (Guidelines.reviewBy, src/engine/review.ts). */
+const REVIEW_KEYS = ["blockAt", "minSeverity", "exclude", "disabledRules", "gateExemptEcosystems"] as const;
+
 /**
  * Validates a Guidelines object. allowIgnores: the REST PUT may carry the stored ignores back;
  * the MCP tool may not (accepted risk goes through accept_risk with reason and end date).
+ * reviewBy (review dates of the settings that loosen the gate) travels with allowIgnores too: only a person, through
+ * REST, sets one. Here only the shape is checked; the engine checks the dates against the stored ones.
  */
 export function validateGuidelines(v: unknown, now: number, opts: { allowIgnores: boolean }): Guidelines {
   const o = reqObject(v, "guidelines");
   const keys = ["note", "minSeverity", "relaxDevDependencies", "blockAt", "ecosystems", "exclude", "disabledRules", "gateExemptEcosystems"];
-  onlyKeys(o, opts.allowIgnores ? [...keys, "ignores"] : keys, "guidelines");
+  onlyKeys(o, opts.allowIgnores ? [...keys, "ignores", "reviewBy"] : keys, "guidelines");
   const g: Guidelines = {};
   const note = optString(o, "note", 2000);
   if (note !== undefined) g.note = note;
@@ -155,6 +160,18 @@ export function validateGuidelines(v: unknown, now: number, opts: { allowIgnores
   // Ecosystems whose missing data does not close the gate (the user's choice in the panel; MCP may only remove).
   if (o.gateExemptEcosystems !== undefined) {
     (g as Guidelines & { gateExemptEcosystems?: string[] }).gateExemptEcosystems = stringList(o.gateExemptEcosystems, "guidelines.gateExemptEcosystems", 50, 64);
+  }
+  if (opts.allowIgnores && o.reviewBy !== undefined && o.reviewBy !== null) {
+    const rb = reqObject(o.reviewBy, "guidelines.reviewBy");
+    onlyKeys(rb, REVIEW_KEYS, "guidelines.reviewBy");
+    const out: NonNullable<Guidelines["reviewBy"]> = {};
+    for (const k of REVIEW_KEYS) {
+      const d = rb[k];
+      if (d === undefined || d === null || d === "") continue;
+      if (typeof d !== "string" || !DATE_RE.test(d)) throw invalid(`guidelines.reviewBy.${k}`, "date_expected");
+      out[k] = d;
+    }
+    g.reviewBy = out;
   }
   if (opts.allowIgnores && o.ignores !== undefined) {
     if (!Array.isArray(o.ignores) || o.ignores.length > 1000) throw invalid("guidelines.ignores", "array_expected");

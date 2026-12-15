@@ -145,6 +145,12 @@ export class FakeFeeds implements FeedsModule {
   cleanCache() {
     return { removedFiles: 0, freedBytes: 0 };
   }
+  snapshots() {
+    return { dir: "", bytes: 0, keep: 2, maxBytes: 0, maxAgeDays: 30, items: [] };
+  }
+  async rollback(): Promise<never> {
+    throw new Error("no snapshots in engine tests");
+  }
   outbound = {
     fetch: async (): Promise<Response> => {
       throw new Error("no network in tests");
@@ -176,6 +182,7 @@ export class FakeFeeds implements FeedsModule {
       errorCode: null,
       errorDetail: null,
       intervalMinutes,
+      touchedTruncated: false,
     });
   }
 }

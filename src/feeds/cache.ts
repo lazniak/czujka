@@ -4,9 +4,7 @@
 
 import { mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-
-const OWN_FILE = /^[a-z0-9][a-z0-9_.-]{0,120}\.(zip|json|csv|gz)$/;
-const TMP_FILE = /^([a-z0-9][a-z0-9_.-]{0,120}\.(?:zip|json|csv|gz))\.tmp-\d+-[0-9a-f]{8}$/;
+import { OWN_FILE, TMP_FILE } from "../core/cache-layout.ts";
 const TMP_MAX_AGE_MS = 3_600_000;
 /** Cleanup goes down to this share of the limit, so it does not run again on the next download. */
 const LOW_WATER = 0.9;
@@ -23,12 +21,23 @@ export class FeedCache {
     private dirOf: () => string,
     private limits: () => CacheLimits,
     private now: () => number = Date.now,
+    /**
+     * U-11: false while the cache folder outside the data folder fails its quick check (swapped for a link,
+     * changed since the last inspection): then nothing is listed and nothing deleted, so a cleanup never follows a
+     * swapped folder elsewhere. Called before every listing.
+     */
+    private safe: () => boolean = () => true,
   ) {}
 
   dir(): string {
     const d = this.dirOf();
     mkdirSync(d, { recursive: true });
     return d;
+  }
+
+  /** The folder, without creating it (U-11: created only after the cache folder passed its check). */
+  path(): string {
+    return this.dirOf();
   }
 
   /** Marks a file (and its temp siblings) as in use until release(). */
@@ -46,6 +55,7 @@ export class FeedCache {
 
   private list(): Array<{ path: string; name: string; bytes: number; mtime: number; tmpOf: string | null }> {
     const d = this.dirOf();
+    if (!this.safe()) return [];
     let names: string[];
     try {
       names = readdirSync(d);

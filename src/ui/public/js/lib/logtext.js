@@ -101,6 +101,11 @@ export function eventParams(e, c) {
   if (d.tools && typeof d.tools === "object" && !Array.isArray(d.tools)) p.tools = listOf(Object.entries(d.tools).map(([k, n]) => `${k} (${typeof n === "number" ? fmtNumber(n, L) : String(n)})`), c);
   if (typeof d.minute === "string" && Number.isFinite(Date.parse(d.minute))) p.minute = fmtTime(Date.parse(d.minute), L);
   if (Array.isArray(d.keys)) p.keys = d.keys.join(", ");
+  // daemon.cache_foreign (U-11): entries in the cache folder that Czujka did not make
+  if (Array.isArray(d.paths)) p.paths = listOf(d.paths.filter((/** @type {unknown} */ x) => typeof x === "string"), c);
+  // db.snapshot_taken, db.rolled_back: feeds of the batch
+  if (Array.isArray(d.feeds)) p.feeds = listOf(d.feeds.filter((/** @type {unknown} */ x) => typeof x === "string"), c);
+  for (const k of ["rows", "restoredRows"]) if (typeof d[k] === "number") p[k] = fmtNumber(d[k], L);
   if (Array.isArray(d.fields)) p.fields = d.fields.join(", ");
   if (Array.isArray(d.ids)) p.ids = d.ids.join(", ");
   if (Array.isArray(d.failed)) p.failed = d.failed.length ? d.failed.map((/** @type {string} */ id) => (c.has("check." + id) ? c.t("check." + id) : id)).join(", ") : c.t("event.none");
@@ -109,6 +114,8 @@ export function eventParams(e, c) {
   if (typeof d.to === "string") p.to = c.has("status." + d.to) ? c.t("status." + d.to) : d.to;
   if (typeof d.until === "string") p.until = fmtDate(d.until, L);
   else p.until = "";
+  // guidelines.review_expired: the gate setting whose review date passed
+  if (typeof d.setting === "string") p.setting = c.has("review.key." + d.setting) ? c.t("review.key." + d.setting) : d.setting;
   if (typeof d.outcome === "string") p.outcome = c.has("event.outcome." + d.outcome) ? c.t("event.outcome." + d.outcome) : d.outcome;
   if (typeof d.kind === "string" && (e.code === "project.created" || e.code === "project.deleted" || e.code === "scan.started")) p.kind = c.has("project.kind." + d.kind) ? c.t("project.kind." + d.kind) : d.kind;
   if (e.code === "security.suppressed" && typeof d.code === "string") p.what = errorWords(d.code, c);
@@ -203,6 +210,10 @@ export function notificationText(n, c) {
     error: p.errorCode ? errorWords(String(p.errorCode), c) : p.error ? errorWords(String(p.error), c) : "",
     failed: typeof p.failed === "number" ? fmtNumber(p.failed, L) : "",
     first: typeof p.first === "string" && p.first ? (c.has("check." + p.first) ? c.t("check." + p.first) : p.first) : "",
+    setting: typeof p.setting === "string" ? (c.has("review.key." + p.setting) ? c.t("review.key." + p.setting) : p.setting) : "",
+    // mcp.old_bridge: the AI client still running an old `czujka mcp` binary, and the app's version
+    client: typeof p.client === "string" ? p.client : "",
+    current: typeof p.current === "string" ? p.current : "",
   };
   const candidates = [];
   if (p.summary) candidates.push(`notif.${n.code}.summary`);

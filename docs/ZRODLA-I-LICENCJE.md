@@ -26,16 +26,16 @@ Tryb „domyślnie” znaczy włączone po instalacji. „Opcjonalnie” znaczy 
 | MITRE CWE (domyślnie) | The MITRE Corporation | Nazwy klas błędów | `https://cwe.mitre.org/data/xml/cwec_latest.xml.zip` | [CWE Terms of Use](https://cwe.mitre.org/about/termsofuse.html) | `MITRE CWE` | Co 7 dni |
 | ENISA EUVD (opcjonalnie) | ENISA | Mapowanie identyfikatorów EUVD na CVE | `https://euvdservices.enisa.europa.eu/api/dump/cve-euvd-mapping` | Bez jawnej licencji danych. [Nota prawna ENISA](https://www.enisa.europa.eu/about-enisa/legal-notice/legal-notice): powielanie dozwolone ze wskazaniem źródła | `EUVD, ENISA` | Co 24 godziny. Włącza tylko użytkownik |
 
-Hosty dozwolone w wersji 0.1 (każdy dla swojego źródła): `osv-vulnerabilities.storage.googleapis.com`, `www.cisa.gov`, `epss.empiricalsecurity.com`, `endoflife.date`, `cwe.mitre.org`, `euvdservices.enisa.europa.eu`. Lista jest widoczna w panelu („Ruch i dziennik”).
+Hosty dozwolone (każdy dla swojego źródła): `osv-vulnerabilities.storage.googleapis.com`, `www.cisa.gov`, `epss.empiricalsecurity.com`, `endoflife.date`, `cwe.mitre.org`, `euvdservices.enisa.europa.eu`, a dla źródeł opcjonalnych z sekcji niżej `nvd.nist.gov` (NVD) oraz `api.github.com`, `github.com`, `release-assets.githubusercontent.com`, `objects.githubusercontent.com` (lista CVE). Lista jest widoczna w panelu („Ruch i dziennik”).
 
-### Opcjonalne, ale bez kanału pobierania w wersji 0.1
+### Opcjonalne na poziomie CVE: NVD i lista CVE (wyłączone domyślnie)
 
-| Źródło | Wydawca | Licencja | Uwaga |
+| Źródło | Wydawca | Licencja | Co i jak Czujka pobiera |
 |---|---|---|---|
-| NVD | NIST | [Domena publiczna (17 U.S.C.), proszona nota](https://nvd.nist.gov/developers/start-here) | Wpis w kodzie ma pustą listę hostów, więc strażnik ruchu odrzuca każde połączenie. Badanie zaleca później feedy JSON 2.0, nie API. |
-| CVE List | CVE Program, MITRE | [CVE Terms of Use](https://www.cve.org/Legal/TermsOfUse) | Jak wyżej: brak hostów, brak pobierania. |
+| NVD, pliki danych JSON 2.0 | NIST | [Domena publiczna (17 U.S.C.), proszona nota](https://nvd.nist.gov/developers/start-here) | Całe pliki `https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-<rok>.json.gz` (2002 do bieżącego, ok. 260 MB) i `nvdcve-2.0-modified.json.gz` z plikami `.meta` (SHA-256). Bez API, bez klucza, bez zapytań o pojedyncze CVE albo CPE. Co 6 godzin tylko `.meta` pliku `modified`; pliki roczne najwyżej co 7 dni i tylko zmienione; najwyżej jedno żądanie na 6 sekund. |
+| Lista CVE V5 | CVE Program, MITRE | [CVE Terms of Use](https://www.cve.org/Legal/TermsOfUse) | Wydania `github.com/CVEProject/cvelistV5`: jedno zapytanie do API GitHuba o najnowsze wydanie (warunkowe), pełny stan z północy (ok. 700 MB) przy pierwszym przebiegu i raz w tygodniu, pomiędzy delta godzinowa (kilobajty do kilku MB). Skrót SHA-256 zasobu z GitHuba sprawdzany przed importem. |
 
-Badanie oznaczyło NVD i listę CVE jako „używać domyślnie”. Kod wersji 0.1 nie pobiera żadnej z nich. Opis w `docs/ARCHITEKTURA.md` mówi „opcjonalnie” (NVD) i milczy o liście CVE.
+Oba źródła włącza tylko człowiek (panel „Źródła” albo `czujka update nvd --enable`, `czujka update cvelist --enable`). Używane są tylko do uzupełnienia oceny CVSS, wagi i CWE we wpisach, które ich nie mają, oraz do listy CVE w sprawdzeniu technologii (zakresy CPE z NVD, zawsze „do sprawdzenia”). Nie tworzą znalezisk. Panel pokazuje przy danych CVE notę NVD („This product uses data from the NVD API but is not endorsed or certified by the NVD.”, z informacją o domenie publicznej) i notę MITRE z sekcji 4. Badanie oznaczyło oba źródła jako „używać domyślnie”; Czujka zostawia je wyłączone, bo dają ok. 1 GB pobrania przy pierwszym przebiegu, a dopasowanie paczek i tak opiera się na OSV.
 
 ### Ekosystemy OSV: co jest włączone
 

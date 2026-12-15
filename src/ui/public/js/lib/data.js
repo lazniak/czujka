@@ -81,8 +81,12 @@ export function toCsv(header, rows) {
 
 const SEV = ["critical", "high", "medium", "low", "unknown"];
 const BLOCK = ["P1", "P2", "P3", "P4", "never"];
-const KEYS = ["note", "minSeverity", "relaxDevDependencies", "blockAt", "ecosystems", "exclude", "ignores", "disabledRules", "gateExemptEcosystems"];
+const KEYS = ["note", "minSeverity", "relaxDevDependencies", "blockAt", "ecosystems", "exclude", "ignores", "disabledRules", "gateExemptEcosystems", "reviewBy"];
 export const MAX_IGNORE_DAYS = 180;
+/** Settings that loosen the gate and carry a review date (Guidelines.reviewBy, src/engine/review.ts). */
+export const REVIEWED = ["blockAt", "minSeverity", "exclude", "disabledRules", "gateExemptEcosystems"];
+/** Days a review date reaches when a person renews a setting or adds one from the gate (LIMITS.defaultReviewDays). */
+export const DEFAULT_REVIEW_DAYS = 90;
 
 /**
  * Checks a Guidelines object written by hand. Returns error codes with parameters (the panel translates them).
@@ -108,6 +112,14 @@ export function validateGuidelines(g, now) {
   for (const k of ["ecosystems", "exclude", "disabledRules", "gateExemptEcosystems"]) {
     const v = o[k];
     if (v !== undefined && (!Array.isArray(v) || v.some((x) => typeof x !== "string"))) add("gl.type", { key: k, type: "string[]" });
+  }
+  if (o.reviewBy !== undefined) {
+    if (!o.reviewBy || typeof o.reviewBy !== "object" || Array.isArray(o.reviewBy)) add("gl.type", { key: "reviewBy", type: "object" });
+    else
+      for (const [k, v] of Object.entries(o.reviewBy)) {
+        if (!REVIEWED.includes(k)) add("gl.unknownKey", { key: "reviewBy." + k });
+        else if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(v)) add("gl.reviewDate", { key: k });
+      }
   }
   if (o.ignores !== undefined) {
     if (!Array.isArray(o.ignores)) add("gl.type", { key: "ignores", type: "array" });
@@ -219,6 +231,73 @@ export function isStale(st) {
 }
 
 /**
+ * True when a list (GET /projects, overview) did not check within its time budget whether the files changed
+ * (stale: null). Such a project is never shown green: nobody showed its result to be current.
+ * @param {any} st
+ */
+export function freshnessUnknown(st) {
+  return st?.stale === null;
+}
+
+/**
+ * Local calendar day of a timestamp, YYYY-MM-DD (review dates are local days, like the engine's).
+ * @param {number} ms
+ */
+export function localDay(ms) {
+  const d = new Date(ms);
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
+}
+
+/**
+ * day + n calendar days, YYYY-MM-DD.
+ * @param {string} day @param {number} n
+ */
+export function addDaysTo(day, n) {
+  const [y, m, d] = day.split("-").map(Number);
+  const x = new Date(Date.UTC(y, m - 1, d + n));
+  return x.toISOString().slice(0, 10);
+}
+
+/**
+ * True when the setting key of g loosens the gate (same rule as the engine's review.ts loosens).
+ * @param {any} g @param {string} key
+ */
+export function loosensGate(g, key) {
+  if (!g) return false;
+  if (key === "blockAt") return g.blockAt === "never";
+  if (key === "minSeverity") return typeof g.minSeverity === "string" && g.minSeverity !== "unknown";
+  return Array.isArray(g[key]) && g[key].length > 0;
+}
+
+/**
+ * Guidelines with a fresh review date for key (today + DEFAULT_REVIEW_DAYS): renewing it, or adding to a setting whose
+ * date passed or was never set. A date still running is kept.
+ * @param {any} g @param {string} key @param {number} now
+ */
+export function withFreshReview(g, key, now) {
+  const today = localDay(now);
+  const stored = g?.reviewBy?.[key];
+  if (typeof stored === "string" && stored >= today) return g;
+  return { ...g, reviewBy: { ...(g?.reviewBy ?? {}), [key]: addDaysTo(today, DEFAULT_REVIEW_DAYS) } };
+}
+
+/**
+ * Guidelines with the loosening of key removed, together with its review date.
+ * @param {any} g @param {string} key
+ */
+export function withoutLoosening(g, key) {
+  const out = { ...g };
+  delete out[key];
+  if (out.reviewBy) {
+    const rb = { ...out.reviewBy };
+    delete rb[key];
+    if (Object.keys(rb).length) out.reviewBy = rb;
+    else delete out.reviewBy;
+  }
+  return out;
+}
+
+/**
  * Light to show for a project: never green (or grey) when the last scan failed or was incomplete, and never green
  * when the files changed after the last scan.
  * @param {any} st project status or an overview row
@@ -228,12 +307,14 @@ export function effectiveLight(st) {
   const scan = incompleteScan(st);
   const light = st?.light ?? "unknown";
   if (scan && (light === "ok" || light === "unknown")) return scan === "error" ? "alert" : "warn";
-  if (isStale(st) && light === "ok") return "unknown";
+  if ((isStale(st) || freshnessUnknown(st)) && light === "ok") return "unknown";
   return light;
 }
 
 /** Details of manifest.include_missing that name a kind of include, not a missing path (src/scan/parsers/python.ts). */
 const INCLUDE_KINDS = new Set(["outside", "absolute", "url", "unresolved"]);
+/** Details of scan.nested_repo: what the nested repository is (src/scan/nested-repo.ts, U-08). */
+const NESTED_REPO_KINDS = new Set(["worktree", "submodule", "vendored"]);
 
 /**
  * Dictionary key and parameters of one scan warning. A detail that names a kind of problem picks a more precise
@@ -250,8 +331,10 @@ export function scanWarnKey(w, has) {
   let variant = "";
   const counted = /^([a-z]+):(\d+)$/.exec(detail);
   if (code === "manifest.include_missing" && INCLUDE_KINDS.has(detail)) variant = detail;
+  else if (code === "scan.nested_repo" && NESTED_REPO_KINDS.has(detail)) variant = detail;
   else if (code === "manifest.unsupported" && /:dynamic$/.test(detail)) variant = "dynamic";
   else if (code === "manifest.unsupported" && (detail === "setup.py" || detail === "setup.cfg")) variant = "setup";
+  else if (code === "scan.failed" && (detail === "scan.path_refused" || detail === "project.path_not_found")) variant = detail;
   else if (code === "manifest.parse_failed") {
     // detail "format:reason@line" (scan.ts reasonOf)
     const m = /^[\w-]+:([a-z_]+)(?:@(\d+))?$/.exec(detail);

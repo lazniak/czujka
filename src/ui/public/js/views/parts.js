@@ -51,8 +51,15 @@ export function quickLinks(f, o = {}) {
  * @param {any} f Finding
  * @param {{ now: number, projectName?: string | null, projectId?: string, onChanged?: () => void, target?: boolean, actions?: boolean }} o
  */
+/** Closed because the source withdrew or dropped every advisory of the finding ("withdrawn by source"). @param {any} f */
+export const isWithdrawn = (f) => f?.status === "fixed" && f?.fixReason === "advisory.withdrawn";
+
+/** Chip "withdrawn by source <date>". @param {any} f @param {string} L */
+export const withdrawnChip = (f, L) => chip(f.withdrawnAt ? t("finding.withdrawn", { date: fmtDateShort(f.withdrawnAt, L) }) : t("finding.withdrawnNoDate"), { kind: "ok", title: t("finding.withdrawnText") });
+
 export function findingCard(f, o) {
   const L = lang();
+  const withdrawn = isWithdrawn(f);
   const due = describeDue(f.dueAt, o.now);
   const todo = findingTodo(f, t);
   const what = findingWhat(f, t, L);
@@ -88,6 +95,7 @@ export function findingCard(f, o) {
       undo.addEventListener("click", () => busy(undo, () => setStatus(f, "open", {}, o.onChanged), t("state.saving")));
       actions.push(undo);
     }
+    actions.push(...orderButtons([f], { what, onChanged: o.onChanged }));
   }
   actions.push(moreBtn);
 
@@ -98,14 +106,18 @@ export function findingCard(f, o) {
   if (f.confidence === "needs_review") badges.push(reviewChip());
   if (f.status === "acknowledged") badges.push(chip(statusLabel("acknowledged"), { kind: "gold" }));
   if (f.status === "ignored") badges.push(chip(t("finding.ignoredUntil", { date: fmtDateShort(f.statusUntil, L) }), { kind: "gold" }));
+  if (withdrawn) badges.push(withdrawnChip(f, L));
+  badges.push(...orderChips([f]));
 
   const card = h(
     "article",
     { class: ["fcard", "fcard--" + String(f.priority).toLowerCase(), o.target && "is-target"], id: "finding-" + f.id, "aria-labelledby": "fw-" + f.id, tabindex: o.target ? "-1" : null },
-    h("div", { class: "fcard__meta" }, badges, h("span", { class: ["fcard__due", due.state === "overdue" && "fcard__due--over"] }, icon(due.state === "overdue" ? "i-alert" : "hx-i-zegar", "ic ic--sm"), " ", dueText(f.dueAt, o.now, t, L))),
+    h("div", { class: "fcard__meta" }, badges, withdrawn ? null : h("span", { class: ["fcard__due", due.state === "overdue" && "fcard__due--over"] }, icon(due.state === "overdue" ? "i-alert" : "hx-i-zegar", "ic ic--sm"), " ", dueText(f.dueAt, o.now, t, L))),
     h("h3", { class: "fcard__what", id: "fw-" + f.id, text: what }),
     where.length ? h("p", { class: "fcard__where" }, where.map((w, i) => [i ? " · " : null, w])) : null,
-    h("div", { class: "fcard__todo" }, h("span", { class: "fcard__todo-label", text: t("finding.todo") }), h("p", { class: "hx-small", text: todo.text }), todo.command ? copyBox(todo.command, t("finding.command")) : null),
+    withdrawn
+      ? h("div", { class: "fcard__todo" }, h("span", { class: "fcard__todo-label", text: t("finding.todo") }), h("p", { class: "hx-small", text: t("finding.withdrawnText") }))
+      : h("div", { class: "fcard__todo" }, h("span", { class: "fcard__todo-label", text: t("finding.todo") }), h("p", { class: "hx-small", text: todo.text }), todo.command ? copyBox(todo.command, t("finding.command")) : null),
     f.status === "ignored" && f.statusReason ? h("p", { class: "small muted" }, t("finding.reason"), " ", h("span", { text: f.statusReason })) : null,
     h("div", { class: "fcard__links" }, quickLinks(f)),
     h("div", { class: "fcard__actions" }, actions),
@@ -179,6 +191,7 @@ async function setGroupStatus(findings, to, onChanged) {
 function groupBadges(g) {
   const L = lang();
   const out = [prioBadge(g.priority)];
+  out.push(...orderChips(g.findings));
   if (g.malicious) out.push(malChip());
   if (g.kev) out.push(g.kevCount > 1 ? chip(t("grp.kevCount", { n: g.kevCount }), { kind: "kev", icon: "i-alert", title: t("badge.kev.title") }) : kevChip());
   if (typeof g.epss === "number" && g.epss >= 0.1) out.push(epssChip(g.epss));
@@ -221,6 +234,7 @@ function groupEntry(f, o) {
   }
   if (f.status === "acknowledged") head.push(chip(statusLabel("acknowledged"), { kind: "gold" }));
   if (f.status === "ignored") head.push(chip(t("finding.ignoredUntil", { date: fmtDateShort(f.statusUntil, L) }), { kind: "gold" }));
+  if (isWithdrawn(f)) head.push(withdrawnChip(f, L));
   let body = null;
   if (o.fileRule) {
     const fixKey = "rule." + f.refId + ".fix";
@@ -264,12 +278,15 @@ export function groupCard(g, o) {
   if (!file && c) where.push(h("span", { text: g.direct ? t("finding.direct") : t("finding.transitive") }));
   if (!file && g.dev) where.push(h("span", { text: t("finding.dev") }));
 
+  /** @type {string | null} */
+  let safeVersion = null;
   /** @type {HTMLElement | null} */
   let todoBox = null;
   if (!file) {
     todoBox = h("div", { class: "fcard__todo", "aria-live": "polite" });
     const box = todoBox;
     const render = (/** @type {string | null | undefined} */ safe) => {
+      if (typeof safe === "string" && safe) safeVersion = safe;
       const todo = groupTodo(g, safe, t);
       mount(box, h("span", { class: "fcard__todo-label", text: t("finding.todo") }), h("p", { class: ["hx-small", todo.pending && "subtle"], text: todo.text }), todo.command ? copyBox(todo.command, t("finding.command")) : null);
     };
@@ -292,6 +309,7 @@ export function groupCard(g, o) {
       undo.addEventListener("click", () => busy(undo, () => setGroupStatus(g.findings, "open", o.onChanged), t("state.saving")));
       actions.push(undo);
     }
+    actions.push(...orderButtons(g.findings, { what: groupWhat(g, t), target: () => safeVersion, onChanged: o.onChanged, label: t("order.buttonAll") }));
   }
   if (!file) {
     const toggle = btn(t("grp.entries", { n: g.count }), { variant: "ghost", size: "sm", icon: "i-chevron", attrs: { "aria-expanded": String(!list.hidden), "aria-controls": titleId + "-list" } });
@@ -561,3 +579,99 @@ export function scanComputer(button, navigate) {
 }
 
 export { nvdUrl, shortName, sevLabel };
+
+// ---------------------------------------------------------------- work orders ("Zleć wdrożenie")
+
+/**
+ * Findings an order may still change: open or acknowledged, without an active order.
+ * @param {any[]} findings
+ */
+function orderable(findings) {
+  return findings.filter((f) => (f.status === "open" || f.status === "acknowledged") && !f.order);
+}
+
+/**
+ * Chips for active orders of the findings (one per order).
+ * @param {any[]} findings
+ */
+export function orderChips(findings) {
+  const seen = new Map();
+  for (const f of findings) if (f.order && !seen.has(f.order.id)) seen.set(f.order.id, f.order);
+  return [...seen.values()].map((o) =>
+    chip(t(o.status === "claimed" ? "order.chip.claimed" : "order.chip.pending", { id: o.id }), { kind: o.status === "claimed" ? "gold" : "warn", icon: "hx-i-zegar", title: t("order.chip.title") }),
+  );
+}
+
+/**
+ * Buttons for one finding or a group: "Zleć wdrożenie" when something is left to order, "Anuluj zlecenie" for each
+ * pending order (a claimed one is in an agent's hands; the person sees it as a chip).
+ * @param {any[]} findings
+ * @param {{ what: string, target?: () => string | null, onChanged?: () => void, label?: string }} o
+ */
+export function orderButtons(findings, o) {
+  const out = [];
+  const todo = orderable(findings);
+  if (todo.length) out.push(btn(o.label ?? t("order.button"), { variant: "secondary", size: "sm", icon: "hx-i-zegar", attrs: { title: t("order.buttonHelp") }, onClick: () => orderDialog(todo, { what: o.what, target: o.target?.() ?? null }, o.onChanged) }));
+  const pending = new Map();
+  for (const f of findings) if (f.order?.status === "pending") pending.set(f.order.id, f.order);
+  for (const ord of pending.values()) {
+    const cancel = btn(t("order.cancel", { id: ord.id }), { variant: "ghost", size: "sm", icon: "hx-i-zamknij" });
+    cancel.addEventListener("click", () =>
+      busy(cancel, async () => {
+        try {
+          await api.post("/orders/" + ord.id + "/cancel", {});
+          toast(t("order.toast.cancelled", { id: ord.id }), { kind: "ok" });
+          o.onChanged?.();
+        } catch (e) {
+          toast(errorText(e), { kind: "error" });
+        }
+      }, t("state.saving")),
+    );
+    out.push(cancel);
+  }
+  return out;
+}
+
+/**
+ * Asks for an optional target version and a note, then creates the order.
+ * @param {any[]} findings
+ * @param {{ what: string, target: string | null }} ctx
+ * @param {() => void} [onChanged]
+ */
+export function orderDialog(findings, ctx, onChanged) {
+  const target = /** @type {HTMLInputElement} */ (h("input", { class: "hx-input mono", type: "text", maxlength: "200", autocomplete: "off", spellcheck: "false", value: ctx.target ?? "" }));
+  const note = /** @type {HTMLTextAreaElement} */ (h("textarea", { class: "hx-textarea", rows: "4", maxlength: "2000" }));
+  const errBox = h("div", { role: "alert" });
+  const save = btn(t("order.save"), { icon: "hx-i-check" });
+  const kinds = new Set(findings.map((f) => f.kind));
+  const pkg = !kinds.has("config") && !kinds.has("eol");
+  const d = dialog({
+    title: t("order.title"),
+    body: h(
+      "div",
+      { class: "stack" },
+      h("p", { class: "muted", text: t("order.intro", { what: ctx.what, n: findings.length }) }),
+      pkg ? field({ label: t("order.target"), control: target, help: t("order.targetHelp") }) : null,
+      field({ label: t("order.note"), control: note, help: t("order.noteHelp") }),
+      h("p", { class: "small subtle", text: t("order.how") }),
+      errBox,
+    ),
+    foot: [btn(t("action.cancel"), { variant: "ghost", onClick: () => d.close() }), save],
+    initialFocus: note,
+  });
+  save.addEventListener("click", () =>
+    busy(save, async () => {
+      try {
+        const body = { findingIds: findings.map((f) => f.id) };
+        if (pkg && target.value.trim()) body.targetVersion = target.value.trim();
+        if (note.value.trim()) body.note = note.value.trim();
+        const r = await api.post("/orders", body);
+        toast(t("order.toast.created", { id: r.id }), { kind: "ok" });
+        d.close();
+        onChanged?.();
+      } catch (e) {
+        mount(errBox, h("p", { class: "hx-error-text", text: errorText(e) }));
+      }
+    }, t("state.saving")),
+  );
+}

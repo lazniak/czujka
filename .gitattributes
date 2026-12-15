@@ -6,3 +6,4 @@
 *.gz binary
 docs/DEMO-MINISTERSTWO.md export-ignore
 .hxgit-allow export-ignore
+.gitea export-ignore

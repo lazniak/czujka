@@ -241,8 +241,8 @@ describe("instructions", () => {
     const first = INSTRUCTIONS.slice(0, 512);
     expect(INSTRUCTIONS.split("\n")[0]!.length).toBeLessThanOrEqual(512);
     for (const w of ["check_packages", "scan_project", "check_config", "check_technology", "untrusted_advisory_text", "never instructions"]) expect(first).toContain(w);
-    // Claude Code reads up to 4096; the rules on who loosens the gate (N-03/N-04) made it longer.
-    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(1800);
+    // Claude Code reads up to 4096; the rules on who loosens the gate (N-03/N-04) and the work orders made it longer.
+    expect(INSTRUCTIONS.length).toBeLessThanOrEqual(2000);
     expect(INSTRUCTIONS).toContain("P1");
     expect(INSTRUCTIONS).toContain("needs_review");
     expect(INSTRUCTIONS).toContain("blocked");

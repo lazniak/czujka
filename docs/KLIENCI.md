@@ -99,6 +99,8 @@ Wpis HTTP przechowuje token jawnym tekstem w pliku konfiguracyjnym klienta. Czuj
 
 Przy stdio ten problem nie istnieje. Most stdio czyta token z pliku Czujki i wysyła go dopiero wtedy, gdy demon na porcie udowodni, że zna ten token. Dzięki temu inny program, który zajął port, go nie dostanie.
 
+Po aktualizacji Czujki klient, który działał w trakcie instalacji, dalej uruchamia stary most (instalator zmienia nazwę starego pliku na `czujka.exe.old-*`). Most podaje demonowi swoją wersję (nagłówek `x-czujka-bridge-version`; most sprzed tej zmiany nie podaje żadnej). Gdy wersja różni się od wersji aplikacji, panel pokazuje powiadomienie z nazwą klienta i prośbą o jego ponowne uruchomienie, a w dzienniku zostaje zdarzenie `mcp.old_bridge`. Pierwsze połączenie tego klienta przez most w bieżącej wersji oznacza powiadomienie jako przeczytane.
+
 ## Klienci
 
 Każda sekcja podaje komendę, plik, klucz, tryb, domyślny transport i fragment ręczny. We fragmentach `czujka` oznacza program z `PATH`.
@@ -132,6 +134,28 @@ HTTP:
 ```
 
 Alternatywa z linii poleceń klienta: `claude mcp add --transport stdio czujka --scope user -- czujka mcp`.
+
+#### Hooki Claude Code (`czujka hook claude-code`)
+
+Jedna komenda obsługuje trzy zdarzenia. Czyta wejście hooka (JSON na stdin), nigdy nie uruchamia demona, nie blokuje sesji i zawsze kończy się kodem 0; gdy nie ma nic do powiedzenia, nic nie wypisuje.
+
+- `SessionStart` i `UserPromptSubmit`: czekające zlecenia wdrożeń projektu z bieżącego folderu (zob. [MCP.md](MCP.md)).
+- `PostToolUse` po `Edit`, `Write` albo `MultiEdit`:
+  - manifest albo lockfile (`package.json`, `package-lock.json`, `requirements*.txt`, `pyproject.toml`, `Cargo.toml`, `Cargo.lock`, `go.mod`, `composer.json`, `Gemfile.lock` i inne pliki, które czyta skan): zależności, których dotknęła edycja (po `Write` wszystkie; po `Edit` i `MultiEdit` także te, którym zmieniła się tylko wersja, przez porównanie z plikiem sprzed edycji, V-05), idą do lokalnej bazy przez demona, tak jak `check_packages`. Dla zakresu (`^4.17.20`) sprawdzana jest najniższa dopuszczona wersja, a sam zakres bez wersji tylko pod kątem złośliwej paczki. Gdy demon nie działa, agent dostaje jedno zdanie z prośbą o `check_packages`;
+  - konfiguracja wdrożenia (Dockerfile, compose, workflow CI, nginx, sshd, Kubernetes, Terraform, ustawienia pip): reguły `check_config` biegną w samym procesie hooka, bez demona.
+  - Wynik wraca do agenta jako `additionalContext` tylko wtedy, gdy coś jest nie tak. Każde zapytanie ma krótki limit czasu (dowód demona 0,6 s, sprawdzenie 1,2 s), linki i udziały sieciowe są pomijane. Plik powyżej 8 MB, wejście hooka powyżej 64 MB i edycja, która dotknęła ponad 500 zależności, dają jedno zdanie „Czujka nie sprawdziła tej edycji” z prośbą o `check_packages` (albo `check_config`) lub `scan_project`, bo cisza hooka znaczy „nic złego” (V-05). Nic nie wychodzi poza komputer. Nazwy paczek, wersje, zakresy, ścieżki i identyfikatory trafiają do kontekstu według tych samych reguł kształtu co odpowiedzi MCP: krótki token bez ograniczników, reszta w `<untrusted_advisory_text>` (V-08).
+
+Rejestracja w `~/.claude/settings.json` (albo `.claude/settings.json` projektu):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "czujka hook claude-code" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "czujka hook claude-code" }] }],
+    "PostToolUse": [{ "matcher": "Edit|Write|MultiEdit", "hooks": [{ "type": "command", "command": "czujka hook claude-code", "timeout": 10 }] }]
+  }
+}
+```
 
 Claude Code zna też skill, który uczy agenta, kiedy wołać Czujkę. Opis w sekcji „Skill dla Claude Code” niżej.
 

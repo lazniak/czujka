@@ -98,8 +98,8 @@ export const SOURCES: readonly SourceInfo[] = [
     requiredNotice: "This product uses data from the NVD API but is not endorsed or certified by the NVD.",
     attribution: "NVD",
     mode: "optional",
-    // No feed in version 0.1 (no table yet). Hosts stay empty so the outbound guard refuses everything.
-    hosts: [],
+    // JSON 2.0 data feeds only (src/feeds/nvd.ts); never the per-CVE API, never an API key.
+    hosts: ["nvd.nist.gov"],
   },
   {
     id: "cve",
@@ -112,7 +112,9 @@ export const SOURCES: readonly SourceInfo[] = [
       "CVE® is a registered trademark of The MITRE Corporation. Copyright © The MITRE Corporation. Use of CVE data is subject to the CVE Terms of Use: https://www.cve.org/Legal/TermsOfUse",
     attribution: "CVE Program",
     mode: "optional",
-    hosts: [],
+    // Release files of github.com/CVEProject/cvelistV5 (src/feeds/cvelist.ts): one GitHub API call names the newest
+    // release, the files come from github.com and its asset host behind the redirect.
+    hosts: ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"],
   },
   // ---------- licence families inside OSV (no hosts of their own) ----------
   fam("osv-ghsa", "GitHub Advisory Database (GHSA)", "GitHub, Inc.", "https://github.com/advisories", "CC-BY 4.0", "https://github.com/github/advisory-database/blob/main/LICENSE.md",

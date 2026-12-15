@@ -20,7 +20,7 @@ import { clearStopRequest, daemonRunning, isAlive, lockFile, lockOwnerAlive, rea
 import { defaultEnv } from "./platform/env.ts";
 import { readTokenFile } from "./platform/fsutil.ts";
 import { cacheMarkerFile, hardenHome, prepareCacheDir, verifyCacheDir, type CacheDirCheck } from "./platform/harden.ts";
-import { driveTypeSupport, resolveLocalPath } from "./core/localpath.ts";
+import { assertLocalHome, driveTypeSupport, resolveLocalPath } from "./core/localpath.ts";
 import { createPlatform, type Platform, type PlatformOptions } from "./platform/index.ts";
 import { OPEN_FILE_TTL_MS, sweepOpenFiles } from "./platform/open.ts";
 import { createRunner } from "./platform/runner.ts";
@@ -125,26 +125,6 @@ async function acquireLock(paths: Paths, port: number): Promise<() => void> {
   throw new CzujkaError("daemon.lock_failed", 500);
 }
 
-/**
- * U-16: the data folder (CZUJKA_HOME, --home) passes the same gate as any path from outside: no share, device,
- * mapped or unknown drive, or link to one, checked on the nearest folder that exists before anything is created.
- */
-function assertLocalHome(home: string): void {
-  let cur = resolve(home);
-  for (let i = 0; i < 64; i++) {
-    try {
-      resolveLocalPath(cur);
-      return;
-    } catch (e) {
-      const code = e instanceof CzujkaError ? e.code : "";
-      if (code !== "path.not_found") throw new CzujkaError("daemon.home_not_local", 500, { reason: (e as CzujkaError).data?.reason ?? code });
-      const up = dirname(cur);
-      if (up === cur) return;
-      cur = up;
-    }
-  }
-}
-
 export async function startDaemon(opts: DaemonOptions = {}): Promise<RunningDaemon> {
   const home = opts.home ?? defaultHome();
   assertLocalHome(home);
@@ -217,6 +197,16 @@ async function startIn(initialPaths: Paths, home: string, opts: DaemonOptions, r
       if (pc.ok) {
         cacheRoot = pc.real;
         for (const a of pc.actions) log.info("daemon.cache_hardened", { action: a });
+        // U-11: entries Czujka did not make are never used; the person sees the list (warning, not a refusal)
+        if (pc.foreign?.length) {
+          const data = { paths: pc.foreign.slice(0, 20), count: pc.foreignCount ?? pc.foreign.length, source: "start" };
+          log.warn("daemon.cache_foreign", data);
+          try {
+            logEvent(db, "security", "daemon.cache_foreign", data, { level: "warn", actor: "daemon" });
+          } catch {
+            // audit log unavailable
+          }
+        }
       } else {
         rejectedCache = storedCache || null;
         const data = { reason: pc.reason, errors: pc.errors.slice(0, 5), paths: pc.insecure.slice(0, 5), source: storedCache ? "setting" : "env" };
@@ -289,7 +279,8 @@ async function startIn(initialPaths: Paths, home: string, opts: DaemonOptions, r
     // The token can be rotated while running (czujka token rotate): read the file, the variable is the fallback.
     const currentToken = () => readTokenFile(paths.tokenFile) ?? token;
     platform = createPlatform(core, { port: () => server?.port ?? wantPort, token: currentToken, ...(opts.platform ?? {}) });
-    // U-11e: a cache folder outside the data folder is inspected again before each download writes to it.
+    // U-11e: a cache folder outside the data folder is checked right before each use; the full inspection runs when
+    // the quick check sees a change and at least every 10 minutes (feeds/cache-guard.ts).
     const cacheRunner = opts.platform?.runner ?? createRunner();
     const cacheEnv = opts.platform?.env ?? defaultEnv();
     const feeds = f.createFeeds(core, { verifyCache: (dir) => verifyCacheDir(dir, cacheRunner, cacheEnv) });

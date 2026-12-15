@@ -184,7 +184,8 @@ function idOnlySearch(db: Db, search: SearchIndex, p: SearchParams): SearchResul
 }
 
 function ftsSearch(db: Db, search: SearchIndex, p: SearchParams): SearchResult {
-  const hits = db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM advisory_fts WHERE advisory_fts MATCH ?").get(p.match!)!.n;
+  const T = search.ftsTable; // advisory_fts, or the old table while migration 6 copies rows
+  const hits = db.query<{ n: number }, [string]>(`SELECT count(*) AS n FROM ${T} WHERE ${T} MATCH ?`).get(p.match!)!.n;
   if (hits <= FTS_EXACT_MAX) return ftsExact(db, search, p);
   return ftsBroad(db, search, p, hits);
 }
@@ -197,11 +198,12 @@ function ftsExact(db: Db, search: SearchIndex, p: SearchParams): SearchResult {
   const relevance = p.sort === "relevance";
   const unmapped = search.hasUnmapped();
   const build = (rank: boolean): { sql: string; params: Params } => {
-    const r = rank ? "bm25(advisory_fts)" : "0";
-    const parts = [`SELECT s.rowid AS sid, ${r} AS rank FROM advisory_fts CROSS JOIN adv_search s ON s.fts = advisory_fts.rowid WHERE advisory_fts MATCH ?`];
+    const T = search.ftsTable;
+    const r = rank ? `bm25(${T})` : "0";
+    const parts = [`SELECT s.rowid AS sid, ${r} AS rank FROM ${T} CROSS JOIN adv_search s ON s.fts = ${T}.rowid WHERE ${T} MATCH ?`];
     const params: Params = [p.match!];
     if (unmapped) {
-      parts.push(`SELECT s.rowid AS sid, ${r} AS rank FROM advisory_fts CROSS JOIN adv_search s ON s.id = advisory_fts.id WHERE advisory_fts MATCH ? AND s.fts IS NULL`);
+      parts.push(`SELECT s.rowid AS sid, ${r} AS rank FROM ${T} CROSS JOIN adv_search s ON s.id = ${T}.id WHERE ${T} MATCH ? AND s.fts IS NULL`);
       params.push(p.match!);
     }
     const ctes = parts.map((sql, i) => `f${i} AS MATERIALIZED (${sql})`);
@@ -247,7 +249,8 @@ function ftsBroad(db: Db, search: SearchIndex, p: SearchParams, hits: number): S
   const density = Math.min(1, hits / Math.max(1, rowCount(db)));  // share of all records that match the text
   const k = Math.min(PROBE_MAX, Math.max(need + 10, Math.ceil((need / Math.max(density, 0.01)) * 1.5)));
   const idParam = JSON.stringify(p.idHits);
-  const probe = "((c.fts > 0 AND EXISTS (SELECT 1 FROM advisory_fts WHERE advisory_fts MATCH ? AND rowid = c.fts)) OR c.id IN (SELECT value FROM json_each(?)))";
+  const T = search.ftsTable;
+  const probe = `((c.fts > 0 AND EXISTS (SELECT 1 FROM ${T} WHERE ${T} MATCH ? AND rowid = c.fts)) OR c.id IN (SELECT value FROM json_each(?)))`;
   const n = rowCount(db);
   const walk = (dir === "DESC" || sort === "epss") && rCount > SMALL_RESULT && (k * n) / Math.max(1, rCount) <= WALK_MAX_ROWS;
   const fc = filters(p, search, "s", walk);

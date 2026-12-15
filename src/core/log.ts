@@ -21,7 +21,13 @@ export interface LoggerOptions {
   /** Write to stderr too. Off for the stdio bridge unless CZUJKA_DEBUG is set. */
   stderr?: boolean;
   keepDays?: number;
+  /** V-15: at most this many bytes in one daily file; past it one "log.capped" line, then nothing until the next day. */
+  maxFileBytes?: number;
 }
+
+/** V-15: default size limit of one daily log file, and the longest line written (a stack trace is cut). */
+export const LOG_FILE_MAX_BYTES = 32 * 1024 * 1024;
+export const LOG_LINE_MAX = 16 * 1024;
 
 export function createLogger(opts: LoggerOptions = {}, scope = "czujka"): Logger {
   const min = ORDER[opts.level ?? ((process.env.CZUJKA_LOG as Level) || "info")] ?? 20;
@@ -34,13 +40,32 @@ export function createLogger(opts: LoggerOptions = {}, scope = "czujka"): Logger
       // logging must never stop the program
     }
   }
+  const maxBytes = opts.maxFileBytes ?? LOG_FILE_MAX_BYTES;
+  // bytes in today's file: read once per day from the file, then counted
+  let day = "";
+  let bytes = 0;
   const write = (level: Level, sc: string, msg: string, data?: Record<string, unknown>) => {
     if (ORDER[level] < min) return;
-    const line = JSON.stringify({ t: new Date().toISOString(), level, scope: sc, msg, ...(data ?? {}) });
+    let line = JSON.stringify({ t: new Date().toISOString(), level, scope: sc, msg, ...(data ?? {}) });
+    if (line.length > LOG_LINE_MAX) line = JSON.stringify({ t: new Date().toISOString(), level, scope: sc, msg, cut: line.slice(0, LOG_LINE_MAX) });
     if (opts.stderr !== false) process.stderr.write(line + "\n");
     if (dir) {
       try {
-        appendFileSync(join(dir, `czujka-${new Date().toISOString().slice(0, 10)}.log`), line + "\n");
+        const today = new Date().toISOString().slice(0, 10);
+        const file = join(dir, `czujka-${today}.log`);
+        if (today !== day) {
+          day = today;
+          try {
+            bytes = statSync(file).size;
+          } catch {
+            bytes = 0;
+          }
+        }
+        if (bytes >= maxBytes) return;
+        const capped = Buffer.byteLength(line) + 1 + bytes >= maxBytes;
+        const out = capped ? JSON.stringify({ t: new Date().toISOString(), level: "warn", scope: "czujka", msg: "log.capped", maxBytes }) : line;
+        appendFileSync(file, out + "\n");
+        bytes = capped ? maxBytes : bytes + Buffer.byteLength(line) + 1;
       } catch {
         // ignore
       }

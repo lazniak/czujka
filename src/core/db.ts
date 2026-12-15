@@ -3,7 +3,7 @@
 import { Database } from "bun:sqlite";
 import { dirname } from "node:path";
 import { mkdirSync } from "node:fs";
-import { MIGRATIONS } from "./schema.ts";
+import { finishFtsMigration, MIGRATIONS } from "./schema.ts";
 import type { EventKind, EventRow } from "./types.ts";
 
 export type Db = Database;
@@ -25,6 +25,7 @@ export function openDb(opts: OpenOptions): Db {
     db.run("PRAGMA temp_store = MEMORY");
     db.run("PRAGMA cache_size = -65536"); // 64 MB
     migrate(db);
+    finishFtsMigration(db);
   }
   return db;
 }
@@ -39,7 +40,8 @@ export function migrate(db: Db): void {
   for (const m of MIGRATIONS) {
     if (m.version <= current) continue;
     db.transaction(() => {
-      db.run(m.sql);
+      if (m.sql) db.run(m.sql);
+      m.run?.(db);
       db.run(`PRAGMA user_version = ${m.version}`);
     })();
   }
@@ -105,8 +107,8 @@ export const EVENT_RETENTION = { rows: 50_000, days: 90, durableRows: 50_000, du
 
 /**
  * U-25: keeps the audit log bounded per bucket, so a flood in one bucket never pushes rows out of another. A bucket is
- * one kind; admin and security are split further by author (an agent "mcp:*" or anyone else) and level (info, or
- * warn/error). Every bucket keeps at most `rows` rows and `days` days (admin and security: durableRows, durableDays).
+ * one kind; admin and security are split further by author (an agent "mcp:*", a refused HTTP request "http" (V-14),
+ * or anyone else) and level (info, or warn/error). Every bucket keeps at most `rows` rows and `days` days (admin and security: durableRows, durableDays).
  * The old single limit for all kinds (maxRows) is not used any more; the parameters stay for callers.
  */
 export function pruneEvents(db: Db, _maxRows = EVENT_RETENTION.rows, maxAgeDays: number = EVENT_RETENTION.days): void {
@@ -120,8 +122,10 @@ export function pruneEvents(db: Db, _maxRows = EVENT_RETENTION.rows, maxAgeDays:
       ? [
           { where: "actor LIKE 'mcp:%' AND level = 'info'", args: [] },
           { where: "actor LIKE 'mcp:%' AND level != 'info'", args: [] },
-          { where: "actor NOT LIKE 'mcp:%' AND level = 'info'", args: [] },
-          { where: "actor NOT LIKE 'mcp:%' AND level != 'info'", args: [] },
+          // V-14: requests the HTTP layer refused (any local process can send them) have a bucket of their own
+          { where: "actor = 'http'", args: [] },
+          { where: "actor NOT LIKE 'mcp:%' AND actor != 'http' AND level = 'info'", args: [] },
+          { where: "actor NOT LIKE 'mcp:%' AND actor != 'http' AND level != 'info'", args: [] },
         ]
       : [{ where: "1 = 1", args: [] }];
     for (const b of buckets) {

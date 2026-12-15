@@ -301,6 +301,8 @@ pre.code { margin: 0; padding: var(--hx-space-3); background: var(--hx-input-bg)
 .field-row > .hx-field { flex: 1 1 14rem; min-width: 0; }
 .hx-field { min-width: 0; }
 .hx-input, .hx-select, .hx-textarea { width: 100%; min-width: 0; }
+/* a select among the buttons of a section head sizes to its text, like its neighbours (Explorer: order, page size) */
+.actions > .hx-select, .actions .row > .hx-select { width: auto; max-width: 100%; }
 .hx-input--sm, .hx-select--sm { min-height: 2.5rem; height: 2.5rem; padding-top: 0; padding-bottom: 0; }
 .range { display: flex; align-items: center; gap: var(--hx-space-3); min-height: 3rem; }
 .range input[type="range"] { flex: 1 1 auto; accent-color: var(--hx-accent); min-width: 0; }
@@ -427,7 +429,6 @@ kbd { font-family: var(--hx-font-mono); font-size: 0.8125rem; padding: 0 0.35rem
 @media (max-width: 559.98px) { .client { grid-template-columns: minmax(0, 1fr); } }
 .tool { display: grid; gap: var(--hx-space-3); }
 .tool__name { font-family: var(--hx-font-mono); font-size: 1rem; margin: 0; }
-.logo-hexart { width: 140px; height: auto; color: var(--hx-accent); display: block; }
 .legal { font-size: 0.8125rem; color: var(--hx-fg-subtle); max-width: 48rem; }
 .notice { white-space: pre-wrap; overflow-wrap: anywhere; }
 .feed-row-progress { min-width: 9rem; }

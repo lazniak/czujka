@@ -4,6 +4,7 @@
 import type { Component, ScanWarning } from "../../core/types.ts";
 import { parseToml } from "../formats/toml.ts";
 import { kid, kids, kidText, parseXml, type XmlElement } from "../formats/xml.ts";
+import { RegistryNotes } from "../registries.ts";
 import { comp, directSpec, dirname, joinRel, out, recordOf, strOf, Unresolved, type ParseContext, type ParseOutput, type ParserDef } from "./common.ts";
 
 const ECO = "Maven";
@@ -133,6 +134,14 @@ export function parsePom(content: string, rel: string, ctx: ParseContext): Parse
     if (t) un.local(dirname(rel), t.replace(/[\\/]?pom\.xml$/i, "") || ".", ["pom.xml"]);
   }
   warnings.push(...un.warnings(rel));
+  // <repositories> and <pluginRepositories> outside Maven Central (U-20): informational, the coordinates are still
+  // checked against the Maven data; <distributionManagement> is where the project publishes, not where it installs from
+  const notes = new RegistryNotes(rel, "Maven");
+  for (const el of [root, ...kids(kid(root, "profiles"), "profile")]) {
+    for (const r of kids(kid(el, "repositories"), "repository")) notes.add("repository", interpolate(kidText(r, "url") ?? "", model.props));
+    for (const r of kids(kid(el, "pluginRepositories"), "pluginRepository")) notes.add("repository", interpolate(kidText(r, "url") ?? "", model.props));
+  }
+  warnings.push(...notes.warnings);
   return out(comps, warnings, un.refs);
 }
 
@@ -177,7 +186,33 @@ export function blankBlockComments(content: string): string {
   return parts.join("");
 }
 
-export function parseBuildGradle(content: string, rel: string): ParseOutput {
+/**
+ * Properties from gradle.properties next to the build script and in every folder above it up to the scan root (the
+ * root project's file applies to every subproject; the nearer file wins). Only key=value and key: value lines;
+ * comments (# and !) and continued lines are skipped. Values that hold "$" are not used.
+ */
+export function gradleProperties(rel: string, ctx: ParseContext | undefined): Map<string, string> {
+  const props = new Map<string, string>();
+  if (!ctx) return props;
+  let dir = dirname(rel);
+  for (let i = 0; i < 32; i++) {
+    const text = ctx.read(dir ? `${dir}/gradle.properties` : "gradle.properties");
+    if (text !== null) {
+      for (const raw of text.split(/\r?\n/).slice(0, 5000)) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#") || line.startsWith("!") || line.endsWith("\\")) continue;
+        const m = /^([A-Za-z_][\w.-]{0,80})\s*[=:]\s*(.{1,100})$/.exec(line);
+        if (!m || m[2]!.includes("$")) continue;
+        if (!props.has(m[1]!)) props.set(m[1]!, m[2]!.trim());
+      }
+    }
+    if (!dir) break;
+    dir = dirname(dir);
+  }
+  return props;
+}
+
+export function parseBuildGradle(content: string, rel: string, ctx?: ParseContext): ParseOutput {
   // strip comments, keep line structure
   const text = blankBlockComments(content).replace(/(^|[^:"'])\/\/.*$/gm, "$1");
   const vars = new Map<string, string>();
@@ -189,6 +224,8 @@ export function parseBuildGradle(content: string, rel: string): ParseOutput {
   }
   // set("name", "1.0") in kts extra blocks
   for (const m of text.matchAll(/\bset\(\s*"([\w.]+)"\s*,\s*"([^"$\n]{1,100})"\s*\)/g)) if (!vars.has(m[1]!)) vars.set(m[1]!, m[2]!);
+  // gradle.properties of this folder and the folders above: used when the script itself does not set the name
+  for (const [k, v] of gradleProperties(rel, ctx)) if (!vars.has(k)) vars.set(k, v);
   const resolve = (v: string): string | null => {
     const r = v.replace(/\$\{?([A-Za-z_][\w.]*)\}?/g, (m, k: string) => vars.get(k) ?? vars.get(k.replace(/^(project|rootProject|ext)\./, "")) ?? m);
     return r.includes("$") ? null : r;
@@ -218,7 +255,199 @@ export function parseBuildGradle(content: string, rel: string): ParseOutput {
   // Declarations the simple reader does not understand (a variable, a function call) are counted: the list of
   // dependencies is then partial and the scan says so (manifest.partial, INCOMPLETE_WARNING_CODES).
   const unknown = countUnknownGradleDeclarations(text);
-  return out(comps, unknown > 0 ? [{ code: "manifest.partial", file: rel, detail: `declarations:${unknown}` }] : []);
+  const warnings: ScanWarning[] = unknown > 0 ? [{ code: "manifest.partial", file: rel, detail: `declarations:${unknown}` }] : [];
+  // a file Gradle cannot compile (an unclosed block, string or comment) is not the list Gradle uses (U-29)
+  const problem = gradleStructureProblem(content);
+  if (problem) warnings.push({ code: "manifest.parse_failed", file: rel, detail: `gradle:${problem.reason}@${problem.line}` });
+  warnings.push(...gradleRepositoryNotes(text, rel));
+  return out(comps, warnings);
+}
+
+/**
+ * First structural problem of a Groovy or Kotlin build script, or null (U-29): brackets that do not pair up, a string
+ * or block comment never closed, a line break inside a one-line string, NUL characters (not a text file). One pass,
+ * linear: strings ('…', "…", '''…''', """…"""), "${…}" inside double-quoted strings, // and /* *\/ comments. Slashy
+ * strings (/…/) are not recognised (rare in build scripts).
+ */
+export function gradleStructureProblem(src: string): { reason: string; line: number } | null {
+  if (src.includes("\u0000")) return { reason: "not_text", line: 1 };
+  const stack: Array<{ close: string; line: number; resume?: string }> = [];
+  let quote: string | null = null;
+  let quoteLine = 0;
+  let line = 1;
+  const pairs: Record<string, string> = { "{": "}", "(": ")", "[": "]" };
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (c === "\n") line++;
+    if (quote !== null) {
+      if (c === "\\") {
+        if (src[i + 1] === "\n") line++;
+        i++;
+      } else if (quote.length === 3 ? src.startsWith(quote, i) : c === quote) {
+        i += quote.length - 1;
+        quote = null;
+      } else if (c === "\n" && quote.length === 1) return { reason: "unclosed_string", line: quoteLine };
+      else if (c === "$" && src[i + 1] === "{" && quote[0] === '"') {
+        stack.push({ close: "}", line, resume: quote });
+        quote = null;
+        i++;
+      }
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "/") {
+      const nl = src.indexOf("\n", i);
+      if (nl < 0) break;
+      i = nl - 1;
+    } else if (c === "/" && src[i + 1] === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end < 0) return { reason: "unclosed_comment", line };
+      for (let k = i; k < end; k++) if (src[k] === "\n") line++;
+      i = end + 1;
+    } else if (c === '"' || c === "'") {
+      quote = src.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      quoteLine = line;
+      i += quote.length - 1;
+    } else if (pairs[c]) stack.push({ close: pairs[c]!, line });
+    else if (c === "}" || c === ")" || c === "]") {
+      const top = stack.pop();
+      if (!top || top.close !== c) return { reason: "unbalanced", line };
+      if (top.resume) quote = top.resume;
+    }
+  }
+  if (quote !== null) return { reason: "unclosed_string", line: quoteLine };
+  if (stack.length) return { reason: "unbalanced", line: stack[stack.length - 1]!.line };
+  return null;
+}
+
+// ---------------------------------------------------------------- Gradle repositories (U-20)
+
+/** Most maven/ivy repository declarations one Gradle file is read for, and characters looked at per block. */
+const MAX_REPO_DECLS = 200;
+const MAX_REPO_BLOCK = 200_000;
+
+/**
+ * Index of the "}" closing the "{" at `open` (strings skipped, comments already blanked), or the end of the text
+ * (at most MAX_REPO_BLOCK characters on).
+ */
+function blockEnd(text: string, open: number): number {
+  let depth = 0;
+  const stop = Math.min(text.length, open + MAX_REPO_BLOCK);
+  for (let i = open; i < stop; i++) {
+    const c = text[i]!;
+    if (c === '"' || c === "'") {
+      const close = text.indexOf(c, i + 1);
+      const nl = text.indexOf("\n", i + 1);
+      if (close < 0 || (nl >= 0 && nl < close)) continue;
+      i = close;
+    } else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return i;
+  }
+  return stop;
+}
+
+/**
+ * manifest.custom_registry notes (informational, U-20) for repositories a Gradle build or settings file installs from:
+ * maven { url "…" }, maven { url = uri("…") }, maven { setUrl("…") }, maven("…"), maven(url = "…") and the same for
+ * ivy. mavenCentral(), google() and gradlePluginPortal() name the public repositories and give no note; repositories
+ * inside publishing { } are where the project publishes, not a source. `text` has its comments blanked.
+ */
+export function gradleRepositoryNotes(text: string, rel: string): ScanWarning[] {
+  const notes = new RegistryNotes(rel, "Maven");
+  const publishing: Array<[number, number]> = [];
+  for (const m of text.matchAll(/\bpublishing\s{0,100}\{/g)) {
+    const open = m.index! + m[0].length - 1;
+    publishing.push([open, blockEnd(text, open)]);
+    if (publishing.length >= MAX_REPO_DECLS) break;
+  }
+  let n = 0;
+  for (const m of text.matchAll(/\b(maven|ivy)\s{0,100}([{(])/g)) {
+    if (++n > MAX_REPO_DECLS) break;
+    if (publishing.some(([a, b]) => m.index! > a && m.index! < b)) continue;
+    const open = m.index! + m[0].length - 1;
+    const option = m[1] === "ivy" ? "ivy" : "repository";
+    if (m[2] === "(") {
+      const arg = /^\(\s{0,100}(?:url\s{0,100}=\s{0,100})?(?:uri\s{0,100}\(\s{0,100})?["']([^"'\n]{1,2000})["']/.exec(text.slice(open, open + 2400));
+      if (arg) notes.add(option, arg[1]!);
+      continue;
+    }
+    const body = text.slice(open, blockEnd(text, open));
+    const url = /\b(?:url|setUrl)\s{0,100}(?:=\s{0,100}|\(\s{0,100})?(?:uri\s{0,100}\(\s{0,100})?["']([^"'\n]{1,2000})["']/.exec(body);
+    if (url) notes.add(option, url[1]!);
+  }
+  return notes.warnings;
+}
+
+// ---------------------------------------------------------------- settings.gradle(.kts)
+
+const GRADLE_BUILD_FILES = ["build.gradle", "build.gradle.kts"] as const;
+const GRADLE_BUILD_AND_SETTINGS = [...GRADLE_BUILD_FILES, "settings.gradle", "settings.gradle.kts"] as const;
+/** Arguments of one include statement read at most (characters), and include statements read at most. */
+const MAX_INCLUDE_ARGS = 4000;
+const MAX_INCLUDE_STATEMENTS = 5000;
+
+/** Text of the arguments after "include": up to the matching ")" or, without one, to the end of the line (more lines after a trailing comma). */
+function includeArgs(text: string, from: number): string {
+  if (text[from] === "(") {
+    let depth = 0;
+    for (let i = from; i < text.length && i < from + MAX_INCLUDE_ARGS; i++) {
+      if (text[i] === "(") depth++;
+      else if (text[i] === ")" && --depth === 0) return text.slice(from + 1, i);
+    }
+    return text.slice(from + 1, from + MAX_INCLUDE_ARGS);
+  }
+  let end = from;
+  for (;;) {
+    const nl = text.indexOf("\n", end);
+    const stop = nl < 0 ? text.length : nl;
+    if (stop - from > MAX_INCLUDE_ARGS || nl < 0 || !/,\s*$/.test(text.slice(end, stop))) return text.slice(from, Math.min(stop, from + MAX_INCLUDE_ARGS));
+    end = stop + 1;
+  }
+}
+
+/**
+ * settings.gradle(.kts): the subprojects of a Gradle build (include ":a:b" is folder a/b, includeFlat "x" is ../x,
+ * project(":a").projectDir = file("dir") moves one) and included builds (includeBuild "path"). It lists no
+ * dependencies: each folder is a ref to its build files, read by the scan when it lies in a skipped folder (T-05 b)
+ * and counted as outside the root otherwise (manifest.partial "outside:<n>", never dropped: a lockfile here does not
+ * lock another build). An include the simple reader cannot resolve (a variable, a loop over folders, a projectDir it
+ * cannot read) gives manifest.partial "includes:<n>" (incomplete): the scan cannot tell that it saw every build file.
+ */
+export function parseGradleSettings(content: string, rel: string): ParseOutput {
+  const text = blankBlockComments(content).replace(/(^|[^:"'])\/\/.*$/gm, "$1");
+  const from = dirname(rel);
+  const un = new Unresolved();
+  let unresolved = 0;
+  const projectPath = (p: string) => (p.startsWith(":") ? p : `:${p}`);
+  const moved = new Map<string, string>();
+  const moveRe = /\bproject\s{0,20}\(\s{0,20}["']([^"'\n]{1,300})["']\s{0,20}\)\s{0,20}\.projectDir\s{0,20}=\s{0,20}(?:file\s{0,20}\(\s{0,20}["']([^"'$\n]{1,300})["']\s{0,20}\)|(?:new\s{1,20})?File\s{0,20}\(\s{0,20}(?:rootDir|settingsDir|rootProject\.projectDir)\s{0,20},\s{0,20}["']([^"'$\n]{1,300})["']\s{0,20}\))/g;
+  for (const m of text.matchAll(moveRe)) moved.set(projectPath(m[1]!), (m[2] ?? m[3])!);
+  unresolved += Math.max(0, (text.match(/\.projectDir\s{0,20}=/g)?.length ?? 0) - [...text.matchAll(moveRe)].length);
+  // a statement: at the start of a line or after "{" or ";", followed by "(" or an argument (never a word in a string)
+  let statements = 0;
+  for (const m of text.matchAll(/(^|[{;])[ \t]{0,100}(include|includeFlat|includeBuild)(?=[ \t]{0,100}\(|[ \t]{1,100}["'A-Za-z_*])[ \t]{0,100}/gm)) {
+    // each statement reads at most MAX_INCLUDE_ARGS characters; past MAX_INCLUDE_STATEMENTS the rest is not resolved
+    if (++statements > MAX_INCLUDE_STATEMENTS) {
+      unresolved++;
+      break;
+    }
+    const args = includeArgs(text, m.index! + m[0].length);
+    const literals = [...args.matchAll(/"([^"$\n]{1,300})"|'([^'\n]{1,300})'/g)].map((x) => (x[1] ?? x[2])!);
+    // anything but string literals and commas is code the reader does not run
+    if (args.replace(/"[^"$\n]{1,300}"|'[^'\n]{1,300}'|[\s,]/g, "")) unresolved++;
+    for (const lit of literals) {
+      if (m[2] === "includeBuild") un.local(from, lit, GRADLE_BUILD_AND_SETTINGS);
+      else if (m[2] === "includeFlat") un.local(from, `../${lit.replace(/^:/, "")}`, GRADLE_BUILD_FILES);
+      else {
+        const p = projectPath(lit);
+        un.local(from, moved.get(p) ?? p.slice(1).replace(/:/g, "/"), GRADLE_BUILD_FILES);
+      }
+    }
+  }
+  const warnings = un.warnings(rel);
+  if (unresolved > 0) warnings.push({ code: "manifest.partial", file: rel, detail: `includes:${unresolved}` });
+  // dependencyResolutionManagement { repositories { … } } and pluginManagement { repositories { … } } (U-20)
+  warnings.push(...gradleRepositoryNotes(text, rel));
+  return out([], warnings, un.refs);
 }
 
 /** Local projects, files and version-catalog references: not registry coordinates, nothing is missing. */
@@ -276,5 +505,7 @@ export const javaParsers: ParserDef[] = [
   { id: "maven.gradle-lockfile", pattern: "gradle.lockfile", ecosystem: ECO, kind: "lockfile", role: "lock", devInfo: true, match: (b) => b === "gradle.lockfile" || /^.+\.lockfile$/.test(b) && b.startsWith("buildscript-gradle"), parse: parseGradleLockfile },
   { id: "maven.pom", pattern: "pom.xml", ecosystem: ECO, kind: "manifest", role: "manifest", match: (b) => b === "pom.xml", parse: parsePom },
   { id: "maven.build-gradle", pattern: "build.gradle(.kts)", ecosystem: ECO, kind: "manifest", role: "manifest", match: (b) => b === "build.gradle" || b === "build.gradle.kts", parse: parseBuildGradle },
+  // subprojects and included builds only, no dependencies (refs)
+  { id: "maven.gradle-settings", pattern: "settings.gradle(.kts)", ecosystem: ECO, kind: "manifest", role: "manifest", match: (b) => b === "settings.gradle" || b === "settings.gradle.kts", parse: parseGradleSettings },
   { id: "maven.version-catalog", pattern: "gradle/libs.versions.toml", ecosystem: ECO, kind: "manifest", role: "manifest", match: (b) => b.endsWith(".versions.toml"), parse: parseVersionCatalog },
 ];

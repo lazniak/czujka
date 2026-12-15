@@ -12,6 +12,17 @@ export function isK8sCandidate(f: FileInfo): boolean {
   return (f.ext === ".yml" || f.ext === ".yaml") && !f.base.endsWith("-lock.yaml") && !isWorkflow(f) && !isComposeFile(f);
 }
 
+const WORKLOAD_LINE = /^[ \t-]*kind:[ \t]*["']?(?:Pod|Deployment|StatefulSet|DaemonSet|Job|CronJob|ReplicaSet|ReplicationController|PodTemplate)["']?[ \t]*(?:#.*)?$/m;
+
+/**
+ * V-04: a YAML file too big for the rules that has apiVersion and a workload kind line. Any YAML is a Kubernetes
+ * candidate by name, so for a big one the content decides whether skipping it hides a workload (an OpenAPI spec or a
+ * data file does not).
+ */
+export function looksLikeK8sWorkload(content: string): boolean {
+  return content.includes("apiVersion") && WORKLOAD_LINE.test(content);
+}
+
 const WORKLOADS = new Set(["Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "ReplicaSet", "ReplicationController", "PodTemplate"]);
 
 /** Capabilities allowed by the Pod Security Standards baseline profile. */

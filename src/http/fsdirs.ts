@@ -5,7 +5,7 @@
 import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join, parse } from "node:path";
-import { resolveLocalPath } from "../core/localpath.ts";
+import { openVerifiedDir, resolveLocalPath, type VerifiedDir } from "../core/localpath.ts";
 import { CzujkaError } from "../core/types.ts";
 
 export const MAX_DIRS = 500;
@@ -98,12 +98,25 @@ export function listDirs(input: string, os: string = platform(), letters?: strin
     throw new CzujkaError(code === "path.not_local" ? "fs.not_local" : "fs.path_invalid", 400, {});
   }
   let entries;
+  let pin: VerifiedDir | null = null;
   try {
     if (!statSync(real).isDirectory()) throw new CzujkaError("fs.not_directory", 400, {});
+    // S-13: open the folder and check where the handle points before listing it; on Windows the held handle keeps
+    // the folder and every folder above it from being renamed until the listing is read
+    try {
+      pin = openVerifiedDir(real, { pin: true });
+    } catch (e) {
+      const code = e instanceof CzujkaError ? e.code : "";
+      if (code === "path.not_local") throw new CzujkaError("fs.not_local", 400, {});
+      if (code === "path.changed") throw new CzujkaError("fs.changed", 409, {});
+      throw new CzujkaError("fs.not_found", 404, {});
+    }
     entries = readdirSync(real, { withFileTypes: true });
   } catch (e) {
     if (e instanceof CzujkaError) throw e;
     throw new CzujkaError("fs.denied", 403, {});
+  } finally {
+    pin?.close();
   }
   const root = parse(real).root;
   const dirs: DirListing["dirs"] = [];

@@ -33,12 +33,16 @@ const state = {
   selfcheck: "pass" as "pass" | "fail",
   feedsBusy: 0,
   feedError: false,
+  /** The last osv:npm run touched more than 5000 advisories (touchedTruncated), now. */
+  feedTruncated: false,
   authFail: false,
   rotated: 0,
   /** N-13: scan answers carry terminal escape sequences in data fields. */
   hostile: false,
   /** N-09: ping answers 429 (a daemon under load). */
   pingBusy: false,
+  /** db snapshots: one applicable snapshot. */
+  snapshots: false,
   settings: { "mcp.requireToken": true, "ui.theme": "auto" } as Record<string, unknown>,
 };
 const ESC_HIDE = "\x1b[8m";
@@ -92,14 +96,25 @@ const fake: ReturnType<typeof Bun.serve> = Bun.serve({
     if (p === "/api/v1/check") {
       const q = (body as { packages: Array<{ ecosystem: string; name: string; version: string | null }> }).packages[0]!;
       const bad = q.name === "lodash";
-      return Response.json({ items: [{ query: q, verdict: bad ? "vulnerable" : "clean", severity: bad ? "high" : "unknown", hits: bad ? [{ advisoryId: "GHSA-35jh-r3h4-6jhm", aliases: ["CVE-2021-23337"], summary: null, severity: "high", cvssScore: 7.2, malicious: false, kev: false, epss: 0.012, fixedVersion: "4.17.21", confidence: "confirmed", links: ["https://github.com/advisories/GHSA-35jh-r3h4-6jhm"] }] : [], safeVersion: bad ? "4.17.21" : null, feedAgeMinutes: 12, notes: [] }] });
+      return Response.json({ items: [{ query: q, verdict: bad ? "vulnerable" : "clean", severity: bad ? "high" : "unknown", hits: bad ? [{ advisoryId: "GHSA-35jh-r3h4-6jhm", aliases: ["CVE-2021-23337"], summary: null, severity: "high", cvssScore: 7.2, malicious: false, kev: false, epss: 0.012, fixedVersion: "4.17.21", confidence: "confirmed", links: ["https://github.com/advisories/GHSA-35jh-r3h4-6jhm"] }] : [], safeVersion: bad ? "4.17.21" : null, feedAgeMinutes: 12, ...(q.name === "crossenv" ? { notes: ["name.lookalike:cross-env"], lookalike: { name: "cross-env", rule: "separator", distance: 0, sources: ["advisories"], privateName: false } } : { notes: [] }) }] });
     }
     if (p === "/api/v1/feeds/update") return Response.json({ started: true }, { status: 202 });
     if (p === "/api/v1/feeds") {
       const busy = state.feedsBusy > 0;
       if (busy) state.feedsBusy--;
-      return Response.json({ items: [{ id: "osv:npm", sourceId: "osv", label: "npm", enabled: true, enabledBy: "default", url: "", status: state.feedError ? "error" : "ok", records: 10, bytes: 1, sha256: null, lastAttemptAt: 1, lastSuccessAt: 1, lastChangedAt: 1, nextDueAt: 1, errorCode: state.feedError ? "http.503" : null, errorDetail: null, intervalMinutes: 360 }], busy, cache: {} });
+      return Response.json({ items: [{ id: "osv:npm", sourceId: "osv", label: "npm", enabled: true, enabledBy: "default", url: "", status: state.feedError ? "error" : "ok", records: 10, bytes: 1, sha256: null, lastAttemptAt: 1, lastSuccessAt: 1, lastChangedAt: state.feedTruncated ? Date.now() : 1, nextDueAt: 1, errorCode: state.feedError ? "http.503" : null, errorDetail: null, intervalMinutes: 360, touchedTruncated: state.feedTruncated }], busy, cache: {} });
     }
+    if (p === "/api/v1/db/snapshots")
+      return Response.json({
+        dir: "C:/czujka/data/snapshots",
+        bytes: state.snapshots ? 3_145_728 : 0,
+        keep: 2,
+        maxBytes: 268_435_456,
+        maxAgeDays: 30,
+        items: state.snapshots ? [{ id: "1765400000000-0a1b2c3d", createdAt: Date.UTC(2026, 11, 10, 6, 0), feeds: ["epss", "osv:npm"], rows: 4120, bytes: 3_145_728, applicable: true }] : [],
+      });
+    if (p === "/api/v1/db/rollback")
+      return Response.json({ snapshotId: "1765400000000-0a1b2c3d", createdAt: Date.UTC(2026, 11, 10, 6, 0), feeds: ["epss", "osv:npm"], restoredRows: 4120, advisories: 12, durationMs: 300 });
     if (p === "/api/v1/selfcheck/run") return Response.json({ status: state.selfcheck, at: 1, version: "0.0.1a", items: [{ id: "canary.log4shell", status: state.selfcheck, data: {}, durationMs: 3 }] });
     if (p === "/api/v1/settings" && req.method === "GET") return Response.json(state.settings);
     if (p === "/api/v1/settings" && req.method === "PATCH") {
@@ -137,7 +152,7 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "czujka-cli-"));
   paths = resolvePaths(join(root, "data"));
   ensureDirs(paths);
-  Object.assign(state, { seen: [], projects: [], blocked: false, selfcheck: "pass", feedsBusy: 0, feedError: false, authFail: false, rotated: 0, hostile: false, pingBusy: false, settings: { "mcp.requireToken": true, "ui.theme": "auto" } });
+  Object.assign(state, { seen: [], projects: [], blocked: false, selfcheck: "pass", feedsBusy: 0, feedError: false, feedTruncated: false, authFail: false, rotated: 0, hostile: false, pingBusy: false, snapshots: false, settings: { "mcp.requireToken": true, "ui.theme": "auto" } });
   strangerSeen.length = 0;
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -337,6 +352,14 @@ describe("talking to the daemon", () => {
     expect(JSON.parse(j.out).verdict).toBe("vulnerable");
   });
 
+  test("check: a look-alike name is a hint line, the exit code stays 0", async () => {
+    daemonUp();
+    const h = harness();
+    expect(await h.run("check", "npm", "crossenv", "1.0.0")).toBe(EXIT.OK);
+    expect(h.out).toContain("very close to the well-known package cross-env");
+    expect(h.out).not.toContain("name.lookalike:");
+  });
+
   test("doctor exits 1 on a failed self-check", async () => {
     daemonUp();
     expect(await harness().run("doctor")).toBe(EXIT.OK);
@@ -357,6 +380,22 @@ describe("talking to the daemon", () => {
     state.feedError = true;
     expect(await harness().run("update")).toBe(EXIT.BLOCKING);
     expect(await harness().run("update", "--no-wait")).toBe(EXIT.OK);
+  });
+
+  test("update names a source whose run touched more than the cap (full re-match), text and JSON", async () => {
+    daemonUp();
+    const plain = harness();
+    expect(await plain.run("update", "osv:npm")).toBe(EXIT.OK);
+    expect(plain.out).not.toContain("5000");
+    state.feedTruncated = true;
+    const h = harness();
+    expect(await h.run("update", "osv:npm")).toBe(EXIT.OK);
+    expect(h.out).toContain("osv:npm: more than 5000 entries changed, so every project was matched again in full.");
+    const j = harness();
+    expect(await j.run("update", "osv:npm", "--json")).toBe(EXIT.OK);
+    const out = JSON.parse(j.out);
+    expect(out.touchedTruncated).toEqual(["osv:npm"]);
+    expect(out.items[0].touchedTruncated).toBe(true);
   });
 
   test("open: browser through the platform layer, or --print", async () => {
@@ -488,6 +527,15 @@ describe("token and tray", () => {
     again.deps.platformEnv = fakeEnv(root, "win32");
     expect(await again.run("tray", "--home", paths.home)).toBe(EXIT.OK);
     expect(again.err).not.toContain("restored");
+  });
+
+  test("U-16: tray --home on a network share or device path is refused before anything starts", async () => {
+    for (const home of ["\\\\server\\share\\czujka", "//server/share/czujka", "\\\\?\\UNC\\server\\share\\czujka", "\\\\.\\pipe\\czujka"]) {
+      const h = harness();
+      h.deps.platformEnv = fakeEnv(root, "win32");
+      expect(await h.run("tray", "--home", home)).toBe(EXIT.USAGE);
+      expect(h.runner.calls.filter((c) => c.detached)).toHaveLength(0);
+    }
   });
 });
 
@@ -783,5 +831,42 @@ describe("round 4: paths from the command line and human-only flags", () => {
   test("update --accept-shrink needs one named source", async () => {
     const h = harness();
     expect(await h.run("update", "--accept-shrink")).toBe(EXIT.USAGE);
+  });
+
+  test("db rollback shows what it would restore and needs --yes; db snapshots lists them", async () => {
+    daemonUp();
+    state.snapshots = true;
+    const list = harness();
+    expect(await list.run("db", "snapshots")).toBe(EXIT.OK);
+    expect(list.out).toContain("osv:npm");
+    expect(list.out).toContain("3.0 MB");
+    const preview = harness();
+    expect(await preview.run("db", "rollback")).toBe(EXIT.BLOCKING);
+    expect(preview.out).toContain("--yes");
+    expect(state.seen.some((s) => s.path === "/api/v1/db/rollback")).toBe(false);
+    const go = harness();
+    expect(await go.run("db", "rollback", "--yes")).toBe(EXIT.OK);
+    expect(state.seen.find((s) => s.path === "/api/v1/db/rollback")!.body).toEqual({ confirm: true });
+    expect(go.out).toContain("4120");
+    state.snapshots = false;
+    expect(await harness().run("db", "rollback", "--yes")).toBe(EXIT.BLOCKING);
+    expect(await harness().run("db", "nope")).toBe(EXIT.USAGE);
+  });
+});
+
+describe("V-11 (fifth review): CZUJKA_HOME on a share is refused by the client too", () => {
+  // A UNC path is a share only on Windows; elsewhere the same text is a local folder name (Linux CI).
+  test.skipIf(process.platform !== "win32")("status refuses a UNC data folder before reading the token; the hook stays silent; a local folder works", async () => {
+    const unc = "\\\\127.0.0.1\\C$\\czujka-home";
+    let read = 0;
+    const h = harness({ env: { CZUJKA_HOME: unc }, paths: resolvePaths(unc), readToken: () => (read++, null) });
+    expect(await h.run("status")).toBe(EXIT.UNAVAILABLE);
+    expect(h.err).toContain("CZUJKA_HOME");
+    expect(read).toBe(0);
+    const hook = harness({ env: { CZUJKA_HOME: unc }, paths: resolvePaths(unc), readToken: () => (read++, null) });
+    expect(await hook.run("hook", "claude-code")).toBe(EXIT.OK);
+    expect(read).toBe(0);
+    daemonUp();
+    expect(await harness({ env: { CZUJKA_HOME: paths.home } }).run("status")).not.toBe(EXIT.UNAVAILABLE);
   });
 });

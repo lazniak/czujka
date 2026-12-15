@@ -15,6 +15,7 @@ import { isCompiled, psArgs, selfCommand, windowsPowerShell, type PlatformEnv } 
 import { checkDb, type DbCheckResult } from "./dbcheck.ts";
 import { loopbackRequest } from "../platform/loopback.ts";
 import type { Runner } from "../platform/runner.ts";
+import { parseBunLock } from "../scan/parsers/npm.ts";
 import pkg from "../../package.json" with { type: "json" };
 
 export type CheckStatus = SelfCheckItem["status"];
@@ -37,6 +38,8 @@ export interface CheckContext {
   probe(address: string, port: number): Promise<boolean>;
   now(): number;
   packageJson: { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
+  /** The repository's own bun.lock (deps.own, from source only). Default: readOwnLock(). */
+  ownLock?: () => string | null;
   /** How to start this program (for `internal dbcheck`). Default: selfCommand() (bun + main.ts in development). */
   self?: { command: string; args: string[] };
 }
@@ -311,13 +314,46 @@ const binaryHash: CheckDef = {
   },
 };
 
+/** The repository's own bun.lock, read when Czujka runs from source (a compiled binary has none). */
+export function readOwnLock(): string | null {
+  try {
+    return readFileSync(join(import.meta.dir, "..", "..", "bun.lock"), "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Runtime dependencies must be empty (fail otherwise). From source, the dev tools in the repository's own bun.lock
+ * (TypeScript, @types/bun and what they pull in) are checked against the local database too: a malicious one
+ * fails, a vulnerable one warns (they never ship in the binary). A compiled binary skips that part with a reason.
+ */
 const depsOwn: CheckDef = {
   id: "deps.own",
   timeoutMs: 2_000,
   async run(ctx) {
     const p = ctx.packageJson;
     const names = [...Object.keys(p.dependencies ?? {}), ...Object.keys(p.optionalDependencies ?? {}), ...Object.keys(p.peerDependencies ?? {})];
-    return names.length ? fail({ dependencies: names }) : pass();
+    if (names.length) return fail({ dependencies: names });
+    if (ctx.compiled) return pass({ reason: "own_lock_binary" });
+    const text = (ctx.ownLock ?? readOwnLock)();
+    if (text === null) return pass({ reason: "own_lock_missing" });
+    let comps: Array<{ name: string; version: string }>;
+    try {
+      comps = parseBunLock(text, "bun.lock").components.filter((c) => c.ecosystem === "npm" && typeof c.version === "string").map((c) => ({ name: c.name, version: c.version as string }));
+    } catch {
+      return warn({ reason: "own_lock_unreadable" });
+    }
+    const unique = [...new Map(comps.map((c) => [`${c.name}@${c.version}`, c])).values()];
+    const results = ctx.modules.engine.checkPackages(unique.map((c) => ({ ecosystem: "npm", name: c.name, version: c.version })));
+    const label = (r: (typeof results)[number]) => `${r.query.name}@${r.query.version} (${r.hits.slice(0, 3).map((h) => h.advisoryId).join(", ")})`;
+    const malicious = results.filter((r) => r.verdict === "malicious").map(label);
+    const vulnerable = results.filter((r) => r.verdict === "vulnerable").map(label);
+    const devTools = unique.length;
+    if (malicious.length) return fail({ reason: "dev_tools_malicious", devTools, malicious, vulnerable });
+    if (vulnerable.length) return warn({ reason: "dev_tools_vulnerable", devTools, vulnerable });
+    if (results.some((r) => r.verdict === "feed_missing")) return pass({ reason: "own_lock_no_data", devTools });
+    return pass({ devTools });
   },
 };
 

@@ -27,7 +27,7 @@ import {
 import { parseOsv, type ParsedOsv } from "./osv-parse.ts";
 import { AdvisoryStore, isActiveParsed } from "./osv-store.ts";
 import { OSV_BASE } from "./sources.ts";
-import { ZipReader, type ZipEntry } from "./zip.ts";
+import { ZIP_FEED_LIMITS, ZipReader, type ZipEntry } from "./zip.ts";
 
 /** Incremental path is used when at most this many records changed. */
 export const INCREMENTAL_MAX = 200;
@@ -227,16 +227,13 @@ export class OsvAdapter implements FeedAdapter {
  */
 export async function importOsvZip(r: FeedRun, store: AdvisoryStore, dl: Downloaded): Promise<Omit<AdapterResult, "bytes">> {
   // The archive sat in the cache between download and now: hash it through the descriptor we then read from.
-  const zip = ZipReader.fromFd(await openVerified(r, dl));
+  const zip = await ZipReader.fromFd(await openVerified(r, dl), { limits: ZIP_FEED_LIMITS.osv, signal: r.signal });
   try {
     const stamp = fileStamp(zip.descriptor);
     const unchangedFile = () => {
       if (fileStamp(zip.descriptor) !== stamp) throw cacheTampered(r, dl.file, dl.sha256, "changed-during-import");
     };
-    const jsonEntries: ZipEntry[] = [];
-    for (const e of zip.entries()) {
-      if (!e.isDirectory && e.flat && e.name.endsWith(".json")) jsonEntries.push(e);
-    }
+    const jsonEntries: ZipEntry[] = await zip.collect((e) => !e.isDirectory && e.flat && e.name.endsWith(".json"), { signal: r.signal });
 
     // ---- phase 1: hashes; with a baseline also the id and state of every changed record (guard, U-24)
     const linked = store.feedIds(r.def.id);

@@ -2,8 +2,9 @@
 
 import type { Component, ScanWarning } from "../../core/types.ts";
 import { normalizeName } from "../../core/ecosystems.ts";
-import { parseJson } from "../formats/jsonc.ts";
+import { FormatError, parseJson } from "../formats/jsonc.ts";
 import { parseToml } from "../formats/toml.ts";
+import { overrideNote, RegistryNotes, uvOverrideCount } from "../registries.ts";
 import {
   ARCHIVE,
   arrayOf,
@@ -201,7 +202,12 @@ function parseRequirementsInto(content: string, rel: string, ctx: ParseContext, 
   acc.refs.push(...un.refs);
 }
 
+/**
+ * requirements*.txt. A file with nothing but blanks (0 bytes, a lost write, a truncated copy) gives
+ * manifest.parse_failed "requirements:empty" (U-29); one with only comments is a deliberate empty list and passes.
+ */
 export function parseRequirements(content: string, rel: string, ctx: ParseContext): ParseOutput {
+  if (!content.trim()) throw new FormatError("requirements", "empty");
   const acc: ReqAcc = { comps: [], warnings: [], refs: [] };
   parseRequirementsInto(content, rel, ctx, acc, new Set([rel]), 0);
   return out(acc.comps, acc.warnings, acc.refs);
@@ -490,7 +496,7 @@ export function parsePyproject(content: string, rel: string, ctx: ParseContext =
   for (const m of fileList(recordOf(uv?.workspace)?.members)) {
     const dir = joinRel(dirname(rel), m);
     if (dir !== null) refs.push({ dir, files: PY_PROJECT_FILES });
-    else un.outside++;
+    else un.outsideAt(dirname(rel), m);
   }
   // [tool.uv.sources] only says where a listed dependency comes from (its name is already a component); a local
   // folder is one more project to scan
@@ -499,6 +505,14 @@ export function parsePyproject(content: string, rel: string, ctx: ParseContext =
     if (p !== null && !ARCHIVE.test(p)) un.local(dirname(rel), p, PY_PROJECT_FILES);
   }
   warnings.push(...un.warnings(rel));
+  // uv indexes other than PyPI and override-dependencies (U-20): informational, uv.lock records what they chose
+  const notes = new RegistryNotes(rel, "PyPI");
+  for (const idx of arrayOf(uv?.index)) notes.add("index", strOf(recordOf(idx)?.url));
+  notes.add("index-url", strOf(uv?.["index-url"]));
+  for (const u of arrayOf(uv?.["extra-index-url"])) notes.add("extra-index-url", strOf(u));
+  // [[tool.poetry.source]] (U-20): a package index Poetry installs from besides or instead of PyPI
+  for (const src of arrayOf(poetry?.source)) notes.add("source", strOf(recordOf(src)?.url));
+  warnings.push(...notes.warnings, ...overrideNote(rel, "overrides", uvOverrideCount(uv)));
   return out(comps, warnings, [...refs, ...un.refs]);
 }
 

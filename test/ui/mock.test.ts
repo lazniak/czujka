@@ -153,6 +153,12 @@ describe("mutations in memory", () => {
     expect((await call("PATCH", "/feeds/euvd", { enabled: true })).data.enabled).toBe(true);
     expect((await call("POST", "/feeds/update", { feedId: "nope" })).data.error.code).toBe("feed.not_found");
     expect((await call("POST", "/feeds/cache/clean", {})).data).toMatchObject({ removedFiles: expect.any(Number), freedBytes: expect.any(Number) });
+    const snaps = (await get("/db/snapshots")).data;
+    expect(snaps.items.length).toBe(2);
+    expect(snaps.items[0].applicable).toBe(true);
+    expect((await call("POST", "/db/rollback", {})).status).toBe(400);
+    expect((await call("POST", "/db/rollback", { confirm: true })).data.feeds).toEqual(snaps.items[0].feeds);
+    expect((await get("/db/snapshots")).data.items.length).toBe(1);
     expect((await call("POST", "/selfcheck/run", {})).data.status).toBeDefined();
     expect((await call("POST", "/clients/codex/connect", { transport: "stdio", withInstructions: true })).data.backups.length).toBe(2);
     expect((await call("POST", "/clients/zed/connect", { transport: "stdio" })).data.error.code).toBe("client.not_detected");

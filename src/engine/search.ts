@@ -3,7 +3,12 @@
 // FTS rowids. Until it is ready the explorer uses the old (slow but correct) queries. Triggers keep the helpers in
 // sync with every writer from the moment the migration ran. Details and numbers: docs/research/wydajnosc-zapytan.md.
 
+import { shortenMalDetails } from "../core/advisory-text.ts";
 import type { Db } from "../core/db.ts";
+import { FTS_OLD } from "../core/schema.ts";
+
+/** Work budget of one full-text copy step (migration 6); the event loop gets control back after it. */
+const FTS_STEP_MS = 40;
 
 // The fragments below must match migration 2 in src/core/schema.ts.
 export const ECO_OVERFLOW_BIT = 62;
@@ -42,6 +47,10 @@ export class SearchIndex {
   private epssChunk = 2000;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private ecoCache: { at: number; bits: Map<string, number> } | null = null;
+  /** Migration 6: "copy" while rows move from advisory_fts_old into the contentless advisory_fts. */
+  private ftsPhase: "" | "copy";
+  private ftsChunk = 200;
+  readonly ftsProgress = { steps: 0, ms: 0, rows: 0, maxStepMs: 0 };
   readonly progress: BuildProgress;
   /** Called once when the index becomes ready (engine recomputes statistics). */
   onReady: (() => void) | null = null;
@@ -49,6 +58,31 @@ export class SearchIndex {
   constructor(private db: Db) {
     this.phase = this.readPhase();
     this.progress = { phase: this.phase, steps: 0, ms: 0, rows: 0 };
+    this.ftsPhase = this.readFtsPhase();
+  }
+
+  private readFtsPhase(): "" | "copy" {
+    try {
+      const v = this.db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get("fts.phase")?.value;
+      if (v !== "copy") return "";
+      // the old table must still be there (a manual drop ends the copy)
+      return this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(FTS_OLD) ? "copy" : "";
+    } catch {
+      return "";
+    }
+  }
+
+  /**
+   * The full-text table readers should query. While migration 6 copies rows, the old table (with the copied text)
+   * is still complete for everything older than the migration; afterwards it is advisory_fts.
+   */
+  get ftsTable(): string {
+    return this.ftsPhase === "copy" ? FTS_OLD : "advisory_fts";
+  }
+
+  /** True while migration 6 moves rows into the contentless full-text table. */
+  get ftsMigrating(): boolean {
+    return this.ftsPhase === "copy";
   }
 
   get ready(): boolean {
@@ -120,9 +154,9 @@ export class SearchIndex {
     return this.ready;
   }
 
-  /** True while background work is left (build, or an EPSS refresh). */
+  /** True while background work is left (build, FTS migration, or an EPSS refresh). */
   get busy(): boolean {
-    return this.phase !== "ready" || this.meta("search.epss_cursor") !== "";
+    return this.phase !== "ready" || this.ftsPhase === "copy" || this.meta("search.epss_cursor") !== "";
   }
 
   /** Recompute adv_search.epss for every advisory with a CVE (after an EPSS update), in the background. */
@@ -168,7 +202,9 @@ export class SearchIndex {
       this.timer = null;
       let more = false;
       try {
-        more = this.phase !== "ready" ? this.step() || this.busy : this.epssStep();
+        if (this.phase !== "ready") more = this.step() || this.busy;
+        else if (this.ftsPhase === "copy") more = this.ftsStep() || this.busy;
+        else more = this.epssStep();
       } catch {
         more = true; // busy (another writer): try again a bit later
       }
@@ -184,7 +220,83 @@ export class SearchIndex {
   /** Runs all pending background work now (tests, tools). */
   drain(): void {
     while (this.phase !== "ready") this.step();
+    while (this.ftsStep());
     while (this.epssStep());
+  }
+
+  /**
+   * One bounded step of migration 6: copies a slice of advisory_fts_old (in rowid order, same rowids, so the
+   * adv_search.fts mapping stays valid in both tables) into the contentless advisory_fts. A row is skipped when its
+   * advisory is gone or the importer has written it again since the migration (it is already in the new table).
+   * Malicious-package reports are shortened on the way (advisory.details too). After the last slice the old table
+   * is dropped. Returns false when there is nothing (left) to do.
+   */
+  ftsStep(): boolean {
+    if (this.ftsPhase !== "copy") return false;
+    const t0 = performance.now();
+    let rows = 0;
+    let seen = 0;
+    let boxed = false;
+    let finished = false;
+    this.db.transaction(() => {
+      const cursor = this.meta("fts.cursor") || MIN_ROWID;
+      const slice = this.db
+        .query<{ r: string; id: string | null; summary: string | null; details: string | null; packages: string | null; aliases: string | null }, [string, number]>(
+          `SELECT CAST(rowid AS TEXT) AS r, id, summary, details, packages, aliases FROM ${FTS_OLD} WHERE rowid > CAST(? AS INTEGER) ORDER BY rowid LIMIT ?`,
+        )
+        .all(cursor, this.ftsChunk);
+      if (slice.length === 0) {
+        // Copy done. Dropping a table of hundreds of megabytes takes seconds, so it waits for the next start
+        // (openDb, before anything listens): readers switch to advisory_fts now.
+        this.setMeta("fts.phase", "drop");
+        this.setMeta("fts.cursor", "");
+        this.ftsPhase = "";
+        finished = true;
+        return;
+      }
+      const adv = this.db.query<{ details: string | null; map: string | null }, [string]>(
+        "SELECT a.details, CAST(s.fts AS TEXT) AS map FROM advisory a LEFT JOIN adv_search s ON s.id = a.id WHERE a.id = ?",
+      );
+      const has = this.db.query<{ x: number }, [string]>("SELECT 1 AS x FROM advisory_fts WHERE rowid = CAST(? AS INTEGER)");
+      const ins = this.db.query("INSERT INTO advisory_fts (rowid, id, summary, details, packages, aliases) VALUES (CAST(? AS INTEGER), ?, ?, ?, ?, ?)");
+      const setDetails = this.db.query("UPDATE advisory SET details = ? WHERE id = ?");
+      let last = cursor;
+      for (const row of slice) {
+        // Time box: shortening a MAL report rewrites the advisory row and its search triggers, so the cost per row
+        // varies a lot. Half the budget, because the full-text index writes its new segment at commit.
+        if (performance.now() - t0 > FTS_STEP_MS / 2) {
+          boxed = true;
+          break;
+        }
+        last = row.r;
+        seen++;
+        if (!row.id) continue;
+        const a = adv.get(row.id);
+        if (!a) continue; // the advisory is gone
+        if (a.map !== null && a.map !== "0" && a.map !== row.r) continue; // rewritten under another rowid
+        if (has.get(row.r)) continue; // rewritten by the importer since the migration
+        let details = row.details;
+        if (row.id.startsWith("MAL-")) {
+          const short = shortenMalDetails(row.id, a.details);
+          if (short !== a.details) setDetails.run(short, row.id);
+          details = short;
+        }
+        ins.run(row.r, row.id, row.summary ?? "", details ?? "", row.packages ?? "", row.aliases ?? "");
+        rows++;
+      }
+      this.setMeta("fts.cursor", last);
+    }).immediate();
+    const ms = performance.now() - t0;
+    this.ftsProgress.steps++;
+    this.ftsProgress.ms += ms;
+    this.ftsProgress.rows += rows;
+    if (!finished) {
+      this.ftsProgress.maxStepMs = Math.max(this.ftsProgress.maxStepMs, ms);
+      // rows per step follow the measured cost (commit included)
+      if (ms > FTS_STEP_MS) this.ftsChunk = Math.max(20, Math.floor(seen * (FTS_STEP_MS / ms) * 0.8));
+      else if (!boxed && ms < FTS_STEP_MS / 2) this.ftsChunk = Math.min(10_000, Math.ceil(this.ftsChunk * 1.25));
+    }
+    return !finished;
   }
 
   stopBackground(): void {
@@ -254,7 +366,7 @@ export class SearchIndex {
     }
     this.db.run(
       `UPDATE adv_search SET fts = NULL WHERE rowid > ?1 AND rowid <= ?2 AND fts > 0
-         AND NOT EXISTS (SELECT 1 FROM advisory_fts f WHERE f.rowid = adv_search.fts AND f.id = adv_search.id)`,
+         AND NOT EXISTS (SELECT 1 FROM ${this.ftsTable} f WHERE f.rowid = adv_search.fts AND f.id = adv_search.id)`,
       [cursor, r.m],
     );
     this.setMeta("search.cursor", String(r.m));
@@ -266,7 +378,7 @@ export class SearchIndex {
     const cursor = this.meta("search.cursor") || MIN_ROWID;
     const r = this.db
       .query<{ c: string | null; n: number }, [string, number]>(
-        "SELECT CAST(max(r) AS TEXT) AS c, count(*) AS n FROM (SELECT rowid AS r FROM advisory_fts WHERE rowid > CAST(? AS INTEGER) ORDER BY rowid LIMIT ?)",
+        `SELECT CAST(max(r) AS TEXT) AS c, count(*) AS n FROM (SELECT rowid AS r FROM ${this.ftsTable} WHERE rowid > CAST(? AS INTEGER) ORDER BY rowid LIMIT ?)`,
       )
       .get(cursor, this.chunk);
     if (!r || !r.c || r.n === 0 || !this.hasUnmapped()) {
@@ -275,7 +387,7 @@ export class SearchIndex {
     }
     this.db.run(
       `UPDATE adv_search SET fts = f.rowid
-       FROM (SELECT rowid, id FROM advisory_fts WHERE rowid > CAST(?1 AS INTEGER) AND rowid <= CAST(?2 AS INTEGER)) AS f
+       FROM (SELECT rowid, id FROM ${this.ftsTable} WHERE rowid > CAST(?1 AS INTEGER) AND rowid <= CAST(?2 AS INTEGER)) AS f
        WHERE adv_search.id = f.id AND adv_search.fts IS NULL`,
       [cursor, r.c],
     );

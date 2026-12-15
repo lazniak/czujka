@@ -4,7 +4,7 @@ import type { Component } from "../../src/core/types.ts";
 import type { ParseContext } from "../../src/scan/parsers/common.ts";
 import {
   findParser,
-  parseBuildGradle,
+  parseBuildGradle, gradleProperties,
   parseBunLock,
   parseCargoLock,
   parseCargoToml,
@@ -639,6 +639,28 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.0")
 }`;
     expect(view(parseBuildGradle(kts, "build.gradle.kts").components)).toEqual(["io.ktor:ktor-server-core@2.3.0 D", "org.junit.jupiter:junit-jupiter@5.10.0 D dev"]);
+  });
+
+  test("gradle.properties: versions from the module folder and the root, the script and the nearer file win", () => {
+    const files: Record<string, string> = {
+      "gradle.properties": "# root\nspringVersion=6.1.0\nguavaVersion = 30.0-jre\nktorVersion: 2.0.0\nbad=${x}\n",
+      "app/gradle.properties": "guavaVersion=32.1.3-jre\n",
+    };
+    const ctx = { read: (r: string) => files[r] ?? null };
+    const kts = `val ktorVersion = "2.3.0"
+dependencies {
+    implementation("org.springframework:spring-core:$springVersion")
+    implementation("com.google.guava:guava:\${guavaVersion}")
+    implementation("io.ktor:ktor-server-core:$ktorVersion")
+    implementation("org.slf4j:slf4j-api:$bad")
+}`;
+    expect(view(parseBuildGradle(kts, "app/build.gradle.kts", ctx).components)).toEqual([
+      "com.google.guava:guava@32.1.3-jre D",
+      "io.ktor:ktor-server-core@2.3.0 D",
+      "org.slf4j:slf4j-api~$bad D",
+      "org.springframework:spring-core@6.1.0 D",
+    ]);
+    expect(gradleProperties("build.gradle", undefined).size).toBe(0);
   });
 
   test("version catalog", () => {

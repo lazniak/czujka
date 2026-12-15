@@ -7,8 +7,9 @@ import { parseJson } from "../core/db.ts";
 import type { AffectedCheck, ScannerModule } from "../core/contracts.ts";
 import { normalizeName } from "../core/ecosystems.ts";
 import type { Confidence, EolRow, OsvRange, Severity } from "../core/types.ts";
+import { bestScore, CveDataQuery } from "./cvedata.ts";
 import { DAY_MS, bestConfidence, cveIds, localDate, maxSeverity, preferredId } from "./util.ts";
-import { looksPrerelease } from "./versions.ts";
+import { looksPrerelease, releaseLine } from "./versions.ts";
 
 export interface AdvisoryMeta {
   id: string;
@@ -26,6 +27,8 @@ export interface AdvisoryMeta {
   ids: string[];
   kev: boolean;
   epss: number | null;
+  /** Feed ("cvelist", "nvd") that filled cvssScore and/or severity because the record has none (cvedata.ts). */
+  enrichedFrom?: string;
 }
 
 export interface AffectedEntry {
@@ -256,11 +259,23 @@ export class Matcher {
   private untouchedMemo = new Map<string, boolean>();
   /** Per package: entries in "most recently blocking first" order (the next candidate is usually hit by the same). */
   private order = new Map<string, AffectedEntry[]>();
+  /** Release-line memo: eco\u0000name\u0000version -> line key (null: unknown). */
+  private lineMemo = new Map<string, string | null>();
+  /** Per package: entries grouped by advisory id. */
+  private byAdv = new Map<string, Map<string, AffectedEntry[]>>();
+  /** Per package and advisory: valid fixed versions of all its entries, with their release lines. */
+  private advFixMemo = new Map<string, Array<{ v: string; line: string | null }>>();
+  /** Same-line override memo: rowId\u0000version -> superseded. */
+  private supersededMemo = new Map<string, boolean>();
+
+  private cveData: CveDataQuery;
 
   constructor(
     private q: Queries,
     private scanner: ScannerModule,
-  ) {}
+  ) {
+    this.cveData = new CveDataQuery(q.db);
+  }
 
   advisory(id: string): AdvisoryMeta | null {
     if (this.meta.has(id)) return this.meta.get(id)!;
@@ -295,6 +310,15 @@ export class Matcher {
         kev,
         epss,
       };
+      // optional CVE-level feeds fill a score or severity the record lacks; its own values always win
+      if ((m.cvssScore === null || m.severity === "unknown") && cves.length) {
+        const best = bestScore(this.cveData.rows(cves));
+        if (best) {
+          if (m.cvssScore === null) m.cvssScore = best.score;
+          if (m.severity === "unknown") m.severity = best.severity;
+          m.enrichedFrom = best.feedId;
+        }
+      }
     }
     this.meta.set(id, m);
     return m;
@@ -380,6 +404,111 @@ export class Matcher {
     return a.localeCompare(b, "en", { numeric: true });
   }
 
+  // ---------------------------------------------------------------- release lines (fixes for several branches)
+
+  /** Release line of a version of the package in its scheme; null when unknown (scheme without lines, bad version). */
+  lineOf(ecosystem: string, name: string, version: string | null): string | null {
+    if (version === null) return null;
+    const k = ecosystem + "\u0000" + name + "\u0000" + version;
+    const hit = this.lineMemo.get(k);
+    if (hit !== undefined) return hit;
+    let line: string | null = null;
+    try {
+      if (this.scanner.scheme(ecosystem).valid(version)) line = releaseLine(ecosystem, version, normalizeName(ecosystem, name), this.scanner);
+    } catch {
+      line = null;
+    }
+    if (this.lineMemo.size < 200_000) this.lineMemo.set(k, line);
+    return line;
+  }
+
+  private entriesByAdvisory(ecosystem: string, name: string): Map<string, AffectedEntry[]> {
+    const k = ecosystem + "\u0000" + normalizeName(ecosystem, name);
+    let m = this.byAdv.get(k);
+    if (!m) {
+      m = new Map();
+      for (const e of this.entries(ecosystem, name)) {
+        let l = m.get(e.advisoryId);
+        if (!l) m.set(e.advisoryId, (l = []));
+        l.push(e);
+      }
+      this.byAdv.set(k, m);
+    }
+    return m;
+  }
+
+  /** Fixed versions one advisory lists for the package (all its entries, never GIT hashes), with their lines. */
+  advisoryFixes(ecosystem: string, name: string, advisoryId: string): Array<{ v: string; line: string | null }> {
+    const k = ecosystem + "\u0000" + normalizeName(ecosystem, name) + "\u0000" + advisoryId;
+    let list = this.advFixMemo.get(k);
+    if (!list) {
+      const set = new Set<string>();
+      for (const e of this.entriesByAdvisory(ecosystem, name).get(advisoryId) ?? []) {
+        for (const f of e.fixed) set.add(f);
+        for (const r of e.ranges) if (r.type !== "GIT") for (const ev of r.events ?? []) if (ev.fixed) set.add(ev.fixed);
+      }
+      list = [...set].filter((v) => typeof v === "string" && !looksLikeCommit(v)).map((v) => ({ v, line: this.lineOf(ecosystem, name, v) }));
+      this.advFixMemo.set(k, list);
+    }
+    return list;
+  }
+
+  /** The advisory lists fixes for two or more release lines of the package (a multi-branch record). */
+  multiBranch(ecosystem: string, name: string, advisoryId: string): boolean {
+    const lines = new Set<string>();
+    for (const f of this.advisoryFixes(ecosystem, name, advisoryId)) if (f.line !== null) lines.add(f.line);
+    return lines.size >= 2;
+  }
+
+  /**
+   * Same release line: entry e (advisory X) affects `version`, but another record of the same vulnerability (it
+   * shares an id with X) lists fixes for several release lines, one of them on the version's own line at or below
+   * it, and none of its entries affects the version; X itself lists no fix on that line. X then only misses the
+   * branch fix (an older or coarser record: "< 5.1.3" where the branch record says "< 4.2.9, >= 5.0.0 < 5.1.3"),
+   * so its claim on this version is set aside. Never for a malicious record; unknown lines change nothing.
+   */
+  superseded(ecosystem: string, name: string, e: AffectedEntry, version: string | null): boolean {
+    if (version === null) return false;
+    const mk = e.rowId + "\u0000" + version;
+    const memo = this.supersededMemo.get(mk);
+    if (memo !== undefined) return memo;
+    let out = false;
+    const line = this.lineOf(ecosystem, name, version);
+    const x = this.advisory(e.advisoryId);
+    if (line !== null && x && !x.malicious && !this.advisoryFixes(ecosystem, name, x.id).some((f) => f.line === line)) {
+      const xIds = new Set(x.ids.map((i) => i.toUpperCase()));
+      for (const [yId, yEntries] of this.entriesByAdvisory(ecosystem, name)) {
+        if (yId === x.id) continue;
+        const y = this.advisory(yId);
+        if (!y || y.withdrawn || y.malicious || !y.ids.some((i) => xIds.has(i.toUpperCase()))) continue;
+        if (!this.multiBranch(ecosystem, name, yId)) continue;
+        if (!this.advisoryFixes(ecosystem, name, yId).some((f) => f.line === line && this.compare(ecosystem, f.v, version) <= 0)) continue;
+        if (yEntries.some((ye) => this.check(ecosystem, version, ye).affected)) continue;
+        out = true;
+        break;
+      }
+    }
+    if (this.supersededMemo.size < 200_000) this.supersededMemo.set(mk, out);
+    return out;
+  }
+
+  /** A confirmed hit of e on version that a branch record of the same vulnerability overrides (see superseded). */
+  private hitSetAside(ecosystem: string, name: string, e: AffectedEntry, version: string, c: AffectedCheck): boolean {
+    return c.affected && c.confidence === "confirmed" && this.superseded(ecosystem, name, e, version);
+  }
+
+  /** Lowest fix the advisory lists on the version's own release line above it; null when none or line unknown. */
+  lineFix(ecosystem: string, name: string, advisoryId: string, version: string | null): string | null {
+    const line = this.lineOf(ecosystem, name, version);
+    if (line === null || version === null) return null;
+    let best: string | null = null;
+    for (const f of this.advisoryFixes(ecosystem, name, advisoryId)) {
+      if (f.line !== line || this.compare(ecosystem, f.v, version) <= 0) continue;
+      if (best === null || this.compare(ecosystem, f.v, best) < 0) best = f.v;
+    }
+    return best;
+  }
+
   /**
    * Entries that rule a version out as an upgrade target (S-02): malicious-package records and known high or
    * critical advisories of the package, not withdrawn.
@@ -408,7 +537,10 @@ export class Matcher {
     const k = ecosystem + "\u0000" + normalizeName(ecosystem, name) + "\u0000" + version;
     let v = this.clean.get(k);
     if (v === undefined) {
-      v = blockers.every((e) => !this.check(ecosystem, version, e).affected);
+      v = blockers.every((e) => {
+        const c = this.check(ecosystem, version, e);
+        return !c.affected || this.hitSetAside(ecosystem, name, e, version, c);
+      });
       this.clean.set(k, v);
     }
     return v;
@@ -487,7 +619,7 @@ export class Matcher {
     for (let i = 0; i < list.length; i++) {
       const e = list[i]!;
       const c = this.check(ecosystem, version, e);
-      if (c.affected && (c.confidence === "confirmed" || this.advisory(e.advisoryId)?.malicious)) {
+      if (c.affected && (c.confidence === "confirmed" || this.advisory(e.advisoryId)?.malicious) && !this.hitSetAside(ecosystem, name, e, version, c)) {
         ok = false;
         // move to front: neighbouring candidates are usually touched by the same entry
         if (i > 0) {
@@ -549,8 +681,15 @@ export class Matcher {
       if (filter && !filter(e.ecosystemFull)) continue;
       const meta = this.advisory(e.advisoryId);
       if (!meta || meta.withdrawn) continue;
-      const c = this.check(ecosystem, version, e);
+      let c = this.check(ecosystem, version, e);
       if (!c.affected) continue;
+      // a coarser record of a vulnerability whose branch record says this version's line is fixed (same line)
+      if (version !== null && this.hitSetAside(ecosystem, name, e, version, c)) continue;
+      // needs_review falls back to the highest fix; with a readable version, the fix on its own line is the answer
+      if (c.confidence !== "confirmed" && c.fixedVersion) {
+        const lf = this.lineFix(ecosystem, name, meta.id, version);
+        if (lf !== null && lf !== c.fixedVersion) c = { ...c, fixedVersion: lf };
+      }
       const prev = perAdv.get(meta.id);
       if (!prev) perAdv.set(meta.id, { meta, check: c });
       else if (prev.check.confidence !== "confirmed" && c.confidence === "confirmed") perAdv.set(meta.id, { meta, check: c });
@@ -603,6 +742,30 @@ export class Matcher {
         kev ||= m.meta.kev;
         if (m.meta.epss !== null && (epss === null || m.meta.epss > epss)) epss = m.meta.epss;
         malicious ||= m.meta.malicious;
+      }
+      // Same release line: when a member that fixes the component on its own line lists fixes for several lines,
+      // members whose fix lies on another line only miss the branch fix; the group's
+      // fix is the highest of the own-line fixes (4.2.1 -> 4.2.9, not 5.1.3). Unknown line: the highest fix, as before.
+      if (name !== undefined && version !== null && members.length > 1) {
+        const line = this.lineOf(ecosystem, name, version);
+        if (line !== null) {
+          const fixOf = (m: { check: AffectedCheck }) => (m.check.fixedVersion && !looksLikeCommit(m.check.fixedVersion) ? m.check.fixedVersion : null);
+          const own = members.filter((m) => {
+            const f = fixOf(m);
+            return f !== null && this.lineOf(ecosystem, name, f) === line;
+          });
+          const other = members.some((m) => {
+            const f = fixOf(m);
+            return f !== null && this.lineOf(ecosystem, name, f) !== line;
+          });
+          if (own.length && other && own.some((m) => this.multiBranch(ecosystem, name, m.meta.id))) {
+            fixed = null;
+            for (const m of own) {
+              const f = fixOf(m)!;
+              if (fixed === null || this.compare(ecosystem, f, fixed) > 0) fixed = f;
+            }
+          }
+        }
       }
       const refId = malicious ? (advisoryIds.find((i) => /^MAL-/i.test(i)) ?? preferredId(advisoryIds)) : preferredId(advisoryIds);
       const ref = members.find((m) => m.meta.id === refId) ?? members[0]!;

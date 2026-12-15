@@ -8,7 +8,7 @@ import { logEvent, updateEventData } from "../core/db.ts";
 import { CzujkaError } from "../core/types.ts";
 import { GUIDE, INSTRUCTIONS, PROMPTS, RESOURCES } from "./content.ts";
 import { validate } from "./jsonschema.ts";
-import { cleanShort, finalText, sanitizeDeep, shapeAbsPath, shapeLabel, shapeToken } from "./text.ts";
+import { cleanShort, finalText, isShortToken, sanitizeDeep, shapeAbsPath, shapeLabel, shapeToken } from "./text.ts";
 import { TOOLS, UsageError, type Rendered, type ToolDef, type ToolEnv, type ToolOutput } from "./tools.ts";
 import { ALL_VERSIONS, ERR, hasStructuredContent, isModernVersion, LATEST_LEGACY, LEGACY_VERSIONS, META_CLIENT_CAPS, META_CLIENT_INFO, META_SERVER_INFO, META_VERSION, allowsBatch } from "./versions.ts";
 
@@ -22,7 +22,20 @@ export interface McpCallContext {
   principal?: string;
   /** Address of the connection (always loopback): the other part of the rate-limit key. */
   remote?: string;
+  /** stdio bridge only: the version the bridge binary reports; null when it reports none (an older binary). */
+  bridgeVersion?: string | null;
 }
+
+/** Notification and event code when a client talks through a bridge binary of another version. */
+export const OLD_BRIDGE_CODE = "mcp.old_bridge";
+/** V-16: summary event once a client (or the daemon) has used its notices of the day. */
+export const OLD_BRIDGE_FLOOD_CODE = "mcp.old_bridge_flood";
+/** V-16: most old-bridge notifications per client and day, and per day for the whole daemon. */
+const OLD_BRIDGE_PER_CLIENT_DAY = 3;
+const OLD_BRIDGE_PER_DAY = 20;
+/** V-16: most audit events for versions past the caps, per client and day and for the daemon (the log stays bounded). */
+const OLD_BRIDGE_AUDIT_CLIENT = 20;
+const OLD_BRIDGE_AUDIT_DAY = 100;
 
 /** Total characters of one tool answer (text blocks plus structured JSON). Bigger answers are cut and paged. */
 export const MAX_RESULT_CHARS = 60_000;
@@ -63,6 +76,12 @@ function validId(v: unknown): v is Id {
 function clientLabel(name: unknown): string | null {
   if (typeof name !== "string" || !name.trim()) return null;
   return cleanShort(name, 64).replace(/[^A-Za-z0-9.@+-]/g, "_");
+}
+
+/** Client name shown to a person in the old-bridge notice: letters, digits, spaces and . @ + - _ only. */
+function bridgeClient(name: unknown): string | null {
+  if (typeof name !== "string" || !name.trim()) return null;
+  return cleanShort(name, 64).replace(/[^\p{L}\p{N} .@+_-]/gu, "_").trim() || null;
 }
 
 class RpcFailure extends Error {
@@ -182,16 +201,104 @@ export function createMcp(modules: Modules): McpModule {
 
   function audit(client: string, tool: string, ms: number, outcome: string, extra: Json): void {
     try {
-      logEvent(core.db, "mcp", "mcp.tool_call", { tool, ms, outcome, ...extra }, { actor: `mcp:${client}`, level: outcome === "internal_error" ? "error" : "info" });
+      logEvent(core.db, "mcp", "mcp.tool_call", { tool, ms, outcome, ...extra }, { actor: `mcp:${client}`, level: outcome === "internal_error" ? "error" : outcome === "unknown_tool" ? "warn" : "info" });
     } catch (e) {
       log.warn("audit_failed", { error: String(e) });
     }
   }
 
+  /** U-29: calls other than a known tool are logged too (list, resource reads, unknown tools), never their arguments. */
+  function auditMethod(era: Era, code: string, data: Json, level: "info" | "warn" = "info"): void {
+    try {
+      logEvent(core.db, "mcp", code, { client: era.client, ...data }, { actor: `mcp:${era.client}`, level });
+    } catch (e) {
+      log.warn("audit_failed", { error: String(e) });
+    }
+  }
+
+  /**
+   * Installer case: an AI client keeps the old `czujka mcp` binary (renamed czujka.exe.old-*) and restarts it. The
+   * bridge reports its version; another version than this daemon's raises one notification per client and version
+   * ("restart the client"), and the first bridge of the current version from that client marks it read.
+   */
+  const bridgesSeen = new Map<string, string>();
+  /** V-16: a day's notices of this kind, in total and per client (a forged client can report any number of versions). */
+  const bridgeDay = { day: "", total: 0, suppressed: 0, capped: false, clients: new Map<string, { notified: number; suppressed: number; summarised: boolean }>() };
+  function noteBridge(rawClient: string, reported: string | null | undefined): void {
+    // V-16: both values come from whoever holds the token: the client name as a short token (shapeActor's rule), the
+    // version in a version's shape, and at most one notification per reported version and day
+    const client = /^[A-Za-z0-9 .@+_-]{1,64}$/.test(rawClient) && isShortToken(rawClient) ? rawClient : "unknown";
+    const version = reported && /^[0-9A-Za-z.+-]{1,32}$/.test(reported) ? reported : "unknown";
+    if (bridgesSeen.get(client) === version) return;
+    if (bridgesSeen.size > MAX_RATE_KEYS) bridgesSeen.clear();
+    bridgesSeen.set(client, version);
+    try {
+      const now = core.now();
+      if (version === VERSION) {
+        core.db.run(`UPDATE notification SET read_at = ? WHERE code = ? AND read_at IS NULL AND json_extract(params, '$.client') = ?`, [now, OLD_BRIDGE_CODE, client]);
+        return;
+      }
+      const params = { client, version, current: VERSION };
+      const day = new Date(now).toISOString().slice(0, 10);
+      if (bridgeDay.day !== day) {
+        bridgeDay.day = day;
+        bridgeDay.total = 0;
+        bridgeDay.suppressed = 0;
+        bridgeDay.capped = false;
+        bridgeDay.clients.clear();
+      }
+      // at most OLD_BRIDGE_PER_CLIENT_DAY notices per client and OLD_BRIDGE_PER_DAY in all; the rest is only audited,
+      // with one summary event per client (and one for the whole daemon) instead of a notice per version
+      let mine = bridgeDay.clients.get(client);
+      if (!mine && bridgeDay.clients.size < MAX_RATE_KEYS) {
+        mine = { notified: 0, suppressed: 0, summarised: false };
+        bridgeDay.clients.set(client, mine);
+      }
+      const clientCapped = !mine || mine.notified >= OLD_BRIDGE_PER_CLIENT_DAY;
+      const dayCapped = bridgeDay.total >= OLD_BRIDGE_PER_DAY;
+      if (clientCapped || dayCapped) {
+        if (mine && clientCapped && !mine.summarised) {
+          mine.summarised = true;
+          logEvent(core.db, "mcp", OLD_BRIDGE_FLOOD_CODE, { client, notified: mine.notified, limit: OLD_BRIDGE_PER_CLIENT_DAY }, { actor: `mcp:${client}`, level: "warn" });
+        }
+        if (dayCapped && !bridgeDay.capped) {
+          bridgeDay.capped = true;
+          logEvent(core.db, "mcp", OLD_BRIDGE_FLOOD_CODE, { client: "*", notified: bridgeDay.total, limit: OLD_BRIDGE_PER_DAY }, { actor: "mcp:*", level: "warn" });
+        }
+        if (bridgeDay.suppressed < OLD_BRIDGE_AUDIT_DAY && (!mine || mine.suppressed < OLD_BRIDGE_AUDIT_CLIENT)) {
+          bridgeDay.suppressed++;
+          if (mine) mine.suppressed++;
+          logEvent(core.db, "mcp", OLD_BRIDGE_CODE, { ...params, suppressed: true }, { actor: `mcp:${client}`, level: "warn" });
+        }
+        return;
+      }
+      const row = core.db
+        .query<{ id: number; ts: number }, [number, string, string, string]>(
+          `INSERT INTO notification (ts, level, code, project_id, finding_id, params, read_at, dedupe) VALUES (?, 'warn', ?, NULL, NULL, ?, NULL, ?)
+           ON CONFLICT(dedupe) DO NOTHING RETURNING id, ts`,
+        )
+        .get(now, OLD_BRIDGE_CODE, JSON.stringify(params), `${OLD_BRIDGE_CODE}:${version}:${VERSION}:${day}`);
+      if (!row) return;
+      mine!.notified++;
+      bridgeDay.total++;
+      logEvent(core.db, "mcp", OLD_BRIDGE_CODE, params, { actor: `mcp:${client}`, level: "warn" });
+      core.bus.emit("notification", { id: row.id, ts: row.ts, level: "warn", code: OLD_BRIDGE_CODE, projectId: null, findingId: null, params, readAt: null });
+    } catch (e) {
+      log.warn("bridge_note_failed", { error: String(e) });
+    }
+  }
+
   async function callTool(params: Json, era: Era): Promise<Json> {
-    if (typeof params.name !== "string") throw new RpcFailure(ERR.INVALID_PARAMS, "tools/call needs params.name (string)");
+    if (typeof params.name !== "string") {
+      audit(era.client, "[invalid]", 0, "unknown_tool", {});
+      throw new RpcFailure(ERR.INVALID_PARAMS, "tools/call needs params.name (string)");
+    }
     const tool = TOOLS.find((t) => t.name === params.name);
-    if (!tool) throw new RpcFailure(ERR.INVALID_PARAMS, `Unknown tool: ${cleanShort(params.name, 100)}`);
+    if (!tool) {
+      // the name is the caller's: a short plain token, else a placeholder (the log is read by people and agents)
+      audit(era.client, /^[A-Za-z0-9_.-]{1,64}$/.test(params.name) ? params.name : "[invalid]", 0, "unknown_tool", {});
+      throw new RpcFailure(ERR.INVALID_PARAMS, `Unknown tool: ${cleanShort(params.name, 100)}`);
+    }
     const args = params.arguments === undefined || params.arguments === null ? {} : params.arguments;
     if (!isObj(args)) throw new RpcFailure(ERR.INVALID_PARAMS, "tools/call params.arguments must be an object");
     const started = performance.now();
@@ -300,6 +407,7 @@ export function createMcp(modules: Modules): McpModule {
   async function dispatch(method: string, params: Json, era: Era): Promise<Json> {
     switch (method) {
       case "tools/list":
+        auditMethod(era, "mcp.tools_list", { outcome: "ok", count: TOOLS.length });
         return { tools: TOOLS.map((t) => toolDescriptor(t, era.version)), ...(era.modern ? { ttlMs: LIST_TTL_MS, cacheScope: "private" } : {}) };
       case "tools/call":
         return callTool(params, era);
@@ -317,9 +425,22 @@ export function createMcp(modules: Modules): McpModule {
         };
       case "resources/templates/list":
         return { resourceTemplates: [], ...(era.modern ? { ttlMs: LIST_TTL_MS, cacheScope: "private" } : {}) };
-      case "resources/read":
-        if (typeof params.uri !== "string") throw new RpcFailure(ERR.INVALID_PARAMS, "resources/read needs params.uri (string)");
-        return readResource(params.uri, era);
+      case "resources/read": {
+        const uri = typeof params.uri === "string" && RESOURCES.some((r) => r.uri === params.uri) ? params.uri : "[unknown]";
+        const started = performance.now();
+        if (typeof params.uri !== "string") {
+          auditMethod(era, "mcp.resource_read", { uri, outcome: "invalid_arguments", ms: 0 }, "warn");
+          throw new RpcFailure(ERR.INVALID_PARAMS, "resources/read needs params.uri (string)");
+        }
+        try {
+          const out = await readResource(params.uri, era);
+          auditMethod(era, "mcp.resource_read", { uri, outcome: "ok", ms: Math.round(performance.now() - started) });
+          return out;
+        } catch (e) {
+          auditMethod(era, "mcp.resource_read", { uri, outcome: e instanceof RpcFailure ? "not_found" : "internal_error", ms: Math.round(performance.now() - started) }, "warn");
+          throw e;
+        }
+      }
     }
     if (era.modern && method === "server/discover") {
       return { supportedVersions: [...ALL_VERSIONS], capabilities: capabilities(), instructions: INSTRUCTIONS, ttlMs: LIST_TTL_MS, cacheScope: "private" };
@@ -345,6 +466,11 @@ export function createMcp(modules: Modules): McpModule {
     if (msg.params !== undefined && !isObj(msg.params)) return rpcError(id, ERR.INVALID_PARAMS, "params must be an object");
     const params = (msg.params ?? {}) as Json;
     const meta = isObj(params._meta) ? params._meta : null;
+
+    if (ctx.transport === "stdio") {
+      const info = method === "initialize" && isObj(params.clientInfo) ? params.clientInfo : isObj(meta?.[META_CLIENT_INFO]) ? (meta?.[META_CLIENT_INFO] as Json) : {};
+      noteBridge(bridgeClient(info.name) ?? bridgeClient(ctx.client) ?? "unknown", ctx.bridgeVersion);
+    }
 
     try {
       if (method === "initialize") {

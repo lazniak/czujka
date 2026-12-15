@@ -348,7 +348,7 @@ function onStreamEvent(name, data) {
     }
   }
   if (name === "settings.changed") reloadSettings();
-  if (["findings.changed", "project.changed", "scan.finished", "feed.finished", "selfcheck.finished", "notification", "stream.reconnected"].includes(name)) refreshOverview();
+  if (["findings.changed", "project.changed", "scan.finished", "feed.finished", "db.restored", "selfcheck.finished", "notification", "stream.reconnected"].includes(name)) refreshOverview();
   try {
     current?.handle?.onEvent?.(name, data);
   } catch (e) {

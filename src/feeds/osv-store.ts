@@ -14,6 +14,19 @@ export function isActiveParsed(p: ParsedOsv): boolean {
   return p.advisory.withdrawn === null && p.affected.length > 0;
 }
 
+/** Tombstones older than this, or beyond the row cap (oldest first), are pruned. */
+export const TOMBSTONE_LIMITS = { days: 400, rows: 50_000, packages: 200, aliases: 50, summary: 500 } as const;
+
+export interface TombstoneRow {
+  id: string;
+  source: string;
+  feed_id: string | null;
+  vanished_at: number;
+  summary: string | null;
+  aliases: string;
+  packages: string;
+}
+
 export function ftsRowid(id: string): bigint {
   const h = BigInt.asUintN(63, BigInt(Bun.hash.wyhash(id, 0x637a756a6bn)));
   return h === 0n ? 1n : h;
@@ -40,8 +53,18 @@ export class AdvisoryStore {
   private qSetFts;
   private qActive;
   private qActiveIn;
+  private qTombIns;
+  private qTombDel;
+  private qTombAdv;
+  private qTombAliases;
+  private qTombPkgs;
+  private pruned = false;
 
-  constructor(private db: Db) {
+  /** now: clock for tombstones (the feed runner's clock in tests). */
+  constructor(
+    private db: Db,
+    private now: () => number = () => Date.now(),
+  ) {
     this.qHash = db.query<{ raw_sha256: string | null }, [string]>("SELECT raw_sha256 FROM advisory WHERE id = ?");
     this.qExists = db.query<{ id: string }, [string]>("SELECT id FROM advisory WHERE id = ?");
     this.qUpsert = db.query(
@@ -71,6 +94,15 @@ export class AdvisoryStore {
     this.qActiveIn = db.query<{ n: number }, [string, string]>(
       `SELECT 1 AS n FROM advisory_feed f JOIN advisory a ON a.id = f.advisory_id WHERE f.feed_id = ? AND f.advisory_id = ? AND ${ACTIVE}`,
     );
+    this.qTombIns = db.query(
+      `INSERT INTO advisory_tombstone (id, source, feed_id, vanished_at, summary, aliases, packages) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET source = excluded.source, feed_id = excluded.feed_id, vanished_at = excluded.vanished_at,
+         summary = excluded.summary, aliases = excluded.aliases, packages = excluded.packages`,
+    );
+    this.qTombDel = db.query("DELETE FROM advisory_tombstone WHERE id = ?");
+    this.qTombAdv = db.query<{ source: string; feed_id: string; summary: string | null }, [string]>("SELECT source, feed_id, summary FROM advisory WHERE id = ?");
+    this.qTombAliases = db.query<{ alias: string }, [string, number]>("SELECT alias FROM alias WHERE advisory_id = ? AND kind != 'related' LIMIT ?");
+    this.qTombPkgs = db.query<{ ecosystem: string; name: string }, [string, number]>("SELECT DISTINCT ecosystem, name FROM affected WHERE advisory_id = ? LIMIT ?");
   }
 
   /** Ids of this feed's active advisories: carried by the feed, not withdrawn, at least one affected package. */
@@ -121,6 +153,7 @@ export class AdvisoryStore {
       this.qDelRef.run(a.id);
     }
     this.qDelFts.run(rowid); // also clears a (very unlikely) hash collision left by another id
+    this.qTombDel.run(a.id); // back in the source: no longer "withdrawn by source" (the next match reopens findings)
     this.qUpsert.run(
       a.id, feedId, a.source, a.summary, a.details, a.published, a.modified, a.withdrawn, a.severity,
       a.cvssScore, a.cvssVector, JSON.stringify(a.cwe), a.malicious ? 1 : 0, sha,
@@ -148,7 +181,12 @@ export class AdvisoryStore {
     return true;
   }
 
+  /**
+   * Deletes an advisory and all its rows. It vanished from every feed that carried it, so it leaves a tombstone:
+   * the "withdrawn by source" state findings show, and the packages a narrowed re-match must look at.
+   */
   remove(id: string): void {
+    this.tombstone(id);
     this.qDelAlias.run(id);
     this.qDelAffected.run(id);
     this.qDelRef.run(id);
@@ -156,4 +194,26 @@ export class AdvisoryStore {
     this.qDelFeedLinks.run(id);
     this.qDelAdv.run(id);
   }
+
+  /** Records (or refreshes) the tombstone of an advisory that is about to be deleted. */
+  private tombstone(id: string): void {
+    const a = this.qTombAdv.get(id);
+    if (!a) return;
+    if (!this.pruned) {
+      this.pruned = true;
+      pruneTombstones(this.db, this.now());
+    }
+    const L = TOMBSTONE_LIMITS;
+    const aliases = this.qTombAliases.all(id, L.aliases).map((r) => r.alias);
+    const packages = this.qTombPkgs.all(id, L.packages).map((r) => ({ ecosystem: r.ecosystem, name: r.name }));
+    const summary = typeof a.summary === "string" ? a.summary.slice(0, L.summary) : null;
+    this.qTombIns.run(id, a.source, a.feed_id, this.now(), summary, JSON.stringify(aliases), JSON.stringify(packages));
+  }
+}
+
+/** Keeps the tombstone table bounded: TOMBSTONE_LIMITS.days and .rows (oldest go first). */
+export function pruneTombstones(db: Db, now: number): void {
+  db.run("DELETE FROM advisory_tombstone WHERE vanished_at < ?", [now - TOMBSTONE_LIMITS.days * 86_400_000]);
+  const cut = db.query<{ vanished_at: number }, [number]>("SELECT vanished_at FROM advisory_tombstone ORDER BY vanished_at DESC LIMIT 1 OFFSET ?").get(TOMBSTONE_LIMITS.rows);
+  if (cut) db.run("DELETE FROM advisory_tombstone WHERE vanished_at <= ?", [cut.vanished_at]);
 }

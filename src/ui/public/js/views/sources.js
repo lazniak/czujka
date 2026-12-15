@@ -1,5 +1,6 @@
 // Sources and licences (specialist): required notices verbatim, feeds with status, size and SHA-256,
-// switch, "download now" with live progress, and the cache with size, limit and cleaning.
+// switch, "download now" with live progress, the cache with size, limit and cleaning, and the snapshots of the
+// public data with "undo the last update" (a person's decision, confirmed in a dialog).
 
 import { h, mount, shape } from "../lib/dom.js";
 import { t, tCode, has, lang } from "../lib/i18n.js";
@@ -22,6 +23,7 @@ export async function render(ctx) {
   /** @type {any[]} */
   let sources = [];
   const cacheBox = h("div");
+  const snapBox = h("div");
   const sourcesBox = h("div", { class: "stack stack--lg" });
 
   const all = btn(t("feeds.updateAll"), { icon: "hx-i-pobierz" });
@@ -162,6 +164,58 @@ export async function render(ctx) {
     );
   }
 
+  const snaps = liveSection(snapBox, () => api.get("/db/snapshots", undefined, ctx.signal), (r) => snapView(r), { skeleton: "table", signal: ctx.signal });
+
+  /**
+   * Snapshots of the public data taken before updates that changed it. Undo puts back the state before the newest
+   * one; projects, findings and settings stay. Only here and in the CLI, never through an agent.
+   * @param {any} r
+   */
+  function snapView(r) {
+    const now = ctx.now();
+    const next = r.items.find((/** @type {any} */ x) => x.applicable);
+    return h(
+      "div",
+      { class: "stack" },
+      r.items.length
+        ? table({
+            caption: t("snap.title"),
+            columns: [
+              { label: t("snap.created"), cls: "nowrap", render: (s) => h("span", { title: fmtDateTime(s.createdAt, L), text: fmtRelative(s.createdAt, now, L) }) },
+              { label: t("snap.feeds"), render: (s) => h("span", { class: "mono small", text: s.feeds.join(", ") }) },
+              { label: t("snap.rows"), cls: "col-num", render: (s) => fmtNumber(s.rows, L) },
+              { label: t("feeds.size"), cls: "col-num", render: (s) => fmtBytes(s.bytes, L) },
+              { label: t("snap.next"), render: (s) => (s.applicable ? chip(t("snap.nextChip"), { kind: "gold" }) : "") },
+            ],
+            rows: r.items,
+          })
+        : h("p", { class: "muted", text: t("snap.none") }),
+      dl([
+        [t("cache.dir"), h("span", { class: "mono small", text: r.dir })],
+        [t("cache.size"), t("snap.sizeOf", { size: fmtBytes(r.bytes, L), keep: r.keep, days: r.maxAgeDays })],
+      ]),
+      h("p", { class: "small subtle", text: t("snap.help") }),
+      next ? h("div", { class: "actions" }, btn(t("snap.rollback"), { variant: "secondary", size: "sm", onClick: (e) => rollback(/** @type {HTMLButtonElement} */ (e.currentTarget), next) })) : null,
+    );
+  }
+
+  /** @param {HTMLButtonElement} b @param {any} s */
+  async function rollback(b, s) {
+    const when = fmtDateTime(s.createdAt, L);
+    const ok = await confirmDialog({ title: t("snap.confirmTitle"), text: t("snap.confirmText", { when, feeds: s.feeds.join(", ") }), confirm: t("snap.rollback"), danger: true });
+    if (!ok) return;
+    await busy(b, async () => {
+      try {
+        const r = await api.post("/db/rollback", { confirm: true });
+        toast(t("snap.done", { when, rows: fmtNumber(r.restoredRows, L) }), { kind: "ok" });
+      } catch (e) {
+        toast(errorText(e), { kind: "error" });
+      }
+      snaps.refresh();
+      feeds.refresh();
+    });
+  }
+
   /** @param {boolean} everything */
   async function cleanCache(everything) {
     try {
@@ -194,6 +248,7 @@ export async function render(ctx) {
       pageHead({ kicker: t("nav.group.trust"), title: t("nav.sources"), lead: t("sources.lead"), actions: [all] }),
       h("section", { class: "section", "aria-labelledby": "feeds-t" }, sectionHead(t("feeds.title"), [], "feeds-t"), feedsBox),
       h("section", { class: "section", "aria-labelledby": "cache-t" }, sectionHead(t("cache.title"), [], "cache-t"), cacheBox),
+      h("section", { class: "section", "aria-labelledby": "snap-t" }, sectionHead(t("snap.title"), [], "snap-t"), snapBox),
       h("section", { class: "section", "aria-labelledby": "src-t" }, sectionHead(t("sources.title"), [], "src-t"), h("p", { class: "muted", text: t("sources.intro") }), sourcesBox),
     ),
   );
@@ -216,7 +271,14 @@ export async function render(ctx) {
         bars.delete(d.feedId);
         toast(d.outcome === "error" ? t("feeds.failed", { feed: d.feedId, error: tCode("error.", d.errorCode ?? "unknown") }) : t("feeds.done", { feed: d.feedId, added: d.added, changed: d.changed }), { kind: d.outcome === "error" ? "error" : "ok" });
         feeds.refresh();
-      } else if (name === "stream.reconnected") feeds.refresh();
+        snaps.refresh();
+      } else if (name === "db.restored") {
+        feeds.refresh();
+        snaps.refresh();
+      } else if (name === "stream.reconnected") {
+        feeds.refresh();
+        snaps.refresh();
+      }
     },
     cleanup() {
       for (const b of bars.values()) b.bar.stop();
@@ -242,6 +304,7 @@ function sourcePanel(s, extra) {
       [t("source.hosts"), s.hosts?.length ? h("ul", { class: "hostlist" }, s.hosts.map((/** @type {string} */ x) => h("li", { text: x }))) : null],
     ]),
     s.requiredNotice ? h("div", { class: "stack stack--sm" }, h("h4", { class: "hx-label", text: t("source.notice") }), h("blockquote", { class: "quote" }, h("p", { class: "quote__text notice", lang: "en", text: s.requiredNotice }))) : null,
+    has("sources.terms." + s.id) ? h("p", { class: "small muted", text: t("sources.terms." + s.id) }) : null,
     extra,
   );
 }

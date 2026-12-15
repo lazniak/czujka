@@ -13,6 +13,7 @@ import {
   type FeedInfo,
   type FindingStatus,
   type KevRow,
+  type LookalikeNote,
   type OsvRange,
   type PackageCheck,
   type PackageHit,
@@ -21,10 +22,12 @@ import {
   type Severity,
   type TechCheck,
 } from "../core/types.ts";
+import { bestCwe, bestScore, CveDataQuery, cpeCovers, cpePairs, cpeRangeText, severityOfScore, type CpeRow } from "./cvedata.ts";
 import { buildFtsQuery } from "./fts.ts";
 import { AFFECTS_ME, TOTAL_CAP, fastSearch, type AdvisoryPage, type SearchParams, type SearchResult } from "./query.ts";
 import type { SearchIndex } from "./search.ts";
 import type { StatsJob } from "./stats.ts";
+import type { LookalikeIndex } from "./lookalike.ts";
 import { EolIndex, Matcher, describeRange, eolStatusOf, type HitGroup, type Queries } from "./match.ts";
 import { crossesMajor } from "./versions.ts";
 import {
@@ -54,6 +57,8 @@ export interface PublicCtx {
   now(): number;
   /** Search helpers (migration 2). Absent or not ready: the old queries are used. */
   search?: SearchIndex;
+  /** Well-known package names for typosquatting hints. Absent or not read yet: no hint (it is informational). */
+  lookalike?: LookalikeIndex;
 }
 
 const bad = (field: string, code = "validation.invalid"): never => {
@@ -152,7 +157,18 @@ export class PublicData {
     const verdict = hits.some((h) => h.malicious) ? "malicious" : hits.length ? "vulnerable" : missing ? "feed_missing" : "clean";
     const safeVersion = verdict === "malicious" ? null : this.safeVersion(matcher, eco.id, name, version, groups, notes);
     if (verdict === "vulnerable" && safeVersion === null) notes.push("no_clean_version");
-    return { query, verdict, severity, hits, safeVersion, feedAgeMinutes, notes };
+    const lookalike = this.lookalikeOf(eco.id, raw.name);
+    if (lookalike) notes.push(`name.lookalike:${lookalike.name}`);
+    return { query, verdict, severity, hits, safeVersion, feedAgeMinutes, notes, lookalike };
+  }
+
+  /** Typosquatting hint (lookalike.ts): informational, so a failure only drops the hint. */
+  private lookalikeOf(ecosystem: string, name: string): LookalikeNote | null {
+    try {
+      return this.c.lookalike?.check(ecosystem, name) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /** No version given: report what holds for every version (malicious, or no fix at all), as needs_review. */
@@ -272,8 +288,42 @@ export class PublicData {
       res.kev = rows.map((r) => ({ cveId: r.cve_id, name: r.name, dateAdded: r.date_added, ransomware: !!r.ransomware }));
       if (rows.length) links.push("https://www.cisa.gov/known-exploited-vulnerabilities-catalog");
     }
+    this.cpeMatches(res, n, prod, v);
     res.links = [...new Set(links.map((l) => safeHttps(l)).filter((l): l is string => !!l))];
     return res;
+  }
+
+  /**
+   * NVD CPE ranges that cover this product version (cvedata.ts): information for a person or an agent choosing a
+   * version, always needs_review, never a finding. Needs NVD data and a version with at least two numbers.
+   */
+  private cpeMatches(res: TechCheck, name: string, prod: { product: string; label: string } | null, version: string | null): void {
+    const v = version?.replace(/^v(?=\d)/i, "") ?? null;
+    if (!v || !/^\d+(\.\d+)+/.test(v)) return;
+    if (!this.c.db.query("SELECT 1 FROM cve_cpe LIMIT 1").get()) return;
+    const pairs = cpePairs([name, ...(prod ? [prod.product, prod.label] : [])]);
+    const q = this.c.db.query<CpeRow, [string, string]>(
+      "SELECT cve_id, vendor, product, version, start_incl, start_excl, end_incl, end_excl FROM cve_cpe WHERE product = ? AND vendor = ? LIMIT 20000",
+    );
+    const hits = new Map<string, { cpe: string; range: string }>();
+    for (const [vendor, product] of pairs) {
+      for (const row of q.all(product, vendor)) {
+        if (!hits.has(row.cve_id) && cpeCovers(row, v)) hits.set(row.cve_id, { cpe: `${row.vendor}:${row.product}`, range: cpeRangeText(row) });
+      }
+    }
+    const info = this.c.db.query<{ state: string | null; cvss3_score: number | null; cvss4_score: number | null }, [string]>(
+      "SELECT state, cvss3_score, cvss4_score FROM cve_info WHERE cve_id = ? AND feed_id = 'nvd'",
+    );
+    const list: NonNullable<TechCheck["cves"]> = [];
+    for (const [cveId, h] of hits) {
+      const i = info.get(cveId);
+      if (i && /^rejected$/i.test(i.state ?? "")) continue;
+      const score = i?.cvss3_score ?? i?.cvss4_score ?? null;
+      list.push({ cveId, severity: score === null ? "unknown" : severityOfScore(score), cvssScore: score, kev: !!this.c.q.kevById.get(cveId), ...h });
+    }
+    list.sort((a, b) => Number(b.kev) - Number(a.kev) || (b.cvssScore ?? -1) - (a.cvssScore ?? -1) || b.cveId.localeCompare(a.cveId));
+    res.cves = list.slice(0, 50);
+    res.cvesTotal = list.length;
   }
 
   // ------------------------------------------------------------ explorer
@@ -417,7 +467,8 @@ export class PublicData {
       const parts: string[] = [];
       if (p.match) {
         // materialised: bm25() must run directly on the FTS table, not inside a flattened compound query
-        ctes.push("fts AS MATERIALIZED (SELECT id, bm25(advisory_fts) AS rank FROM advisory_fts WHERE advisory_fts MATCH ?)");
+        const T = this.c.search?.ftsTable ?? "advisory_fts";
+        ctes.push(`fts AS MATERIALIZED (SELECT id, bm25(${T}) AS rank FROM ${T} WHERE ${T} MATCH ?)`);
         parts.push("SELECT id, rank FROM fts");
         cteParams.push(p.match);
       }
@@ -569,7 +620,34 @@ export class PublicData {
       const e = this.c.db.query<{ cve_id: string; score: number; percentile: number; date: string }, [string]>("SELECT * FROM epss WHERE cve_id = ?").get(c);
       if (e && (!epss || e.score > epss.score)) epss = { cveId: e.cve_id, score: e.score, percentile: e.percentile, date: e.date };
     }
-    const cweList = parseJson<string[]>(r.cwe, []);
+    // optional CVE-level feeds (NVD, CVE List): shown as their own block; they fill only what the record lacks
+    const cveData = new CveDataQuery(this.c.db).rows(cves);
+    const enriched: NonNullable<AdvisoryDetail["enriched"]> = {};
+    let severity = r.severity as Severity;
+    let cvssScore = r.cvss_score;
+    let cvssVector = r.cvss_vector;
+    let cweList = parseJson<string[]>(r.cwe, []);
+    if (cvssScore === null || severity === "unknown") {
+      const best = bestScore(cveData);
+      if (best) {
+        if (cvssScore === null) {
+          cvssScore = best.score;
+          cvssVector = best.vector;
+          enriched.cvss = best.feedId;
+        }
+        if (severity === "unknown") {
+          severity = best.severity;
+          enriched.severity = best.feedId;
+        }
+      }
+    }
+    if (cweList.length === 0) {
+      const c = bestCwe(cveData);
+      if (c) {
+        cweList = c.cwe;
+        enriched.cwe = c.feedId;
+      }
+    }
     const cweName = this.c.db.query<{ name: string }, [string]>("SELECT name FROM cwe WHERE id = ?");
     const cweInfo = cweList.map((c) => ({ id: c, name: cweName.get(c)?.name ?? null }));
     const local = this.c.db
@@ -591,9 +669,9 @@ export class PublicData {
       published: r.published,
       modified: r.modified,
       withdrawn: r.withdrawn,
-      severity: r.severity as Severity,
-      cvssScore: r.cvss_score,
-      cvssVector: r.cvss_vector,
+      severity,
+      cvssScore,
+      cvssVector,
       cwe: cweList,
       malicious: !!r.malicious,
       aliases: aliasRows,
@@ -605,6 +683,8 @@ export class PublicData {
       links: this.links([id], ids),
       local,
       origin: { sourceId, feedId: r.feed_id, licence: src?.licenceName ?? "", licenceUrl: (src && safeHttps(src.licenceUrl)) ?? "" },
+      cveData,
+      enriched,
     };
   }
 
@@ -685,7 +765,7 @@ export class PublicData {
       )
       .all(eco.id, n)
       .map((u) => ({ projectId: u.project_id, projectName: u.pname, version: u.version }));
-    return { ecosystem: eco.id, name: n, registryUrl: registryLink(eco.id, n), advisories, usedBy };
+    return { ecosystem: eco.id, name: n, registryUrl: registryLink(eco.id, n), advisories, usedBy, lookalike: this.lookalikeOf(eco.id, name) };
   }
 
   // ------------------------------------------------------------ stats
@@ -705,9 +785,9 @@ export class PublicData {
     for (const r of db.query<{ priority: string; n: number }, []>("SELECT priority, count(*) AS n FROM finding WHERE status IN ('open','acknowledged') GROUP BY priority").all()) {
       if ((PRIORITIES as readonly string[]).includes(r.priority)) openByPriority[r.priority as keyof typeof openByPriority] = r.n;
     }
-    const fixedLast30d = db.query<{ n: number }, [number]>("SELECT count(*) AS n FROM finding WHERE status = 'fixed' AND resolved_at >= ?").get(now - 30 * DAY_MS)!.n;
+    const fixedLast30d = db.query<{ n: number }, [number]>("SELECT count(*) AS n FROM finding WHERE status = 'fixed' AND ifnull(fix_reason, '') != 'advisory.withdrawn' AND resolved_at >= ?").get(now - 30 * DAY_MS)!.n;
     const days = db
-      .query<{ d: number }, []>("SELECT (resolved_at - first_seen) / 86400000.0 AS d FROM finding WHERE status = 'fixed' AND resolved_at IS NOT NULL ORDER BY resolved_at DESC LIMIT 2000")
+      .query<{ d: number }, []>("SELECT (resolved_at - first_seen) / 86400000.0 AS d FROM finding WHERE status = 'fixed' AND ifnull(fix_reason, '') != 'advisory.withdrawn' AND resolved_at IS NOT NULL ORDER BY resolved_at DESC LIMIT 2000")
       .all()
       .map((r) => r.d)
       .sort((a, b) => a - b);

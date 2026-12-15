@@ -5,8 +5,8 @@
 import { api, ApiError } from "./api.js";
 
 export const BUS_EVENTS = [
-  "feed.started", "feed.progress", "feed.finished", "scan.started", "scan.finished", "findings.changed",
-  "project.changed", "notification", "selfcheck.finished", "settings.changed",
+  "feed.started", "feed.progress", "feed.finished", "scan.started", "scan.progress", "scan.finished", "findings.changed",
+  "project.changed", "notification", "selfcheck.finished", "settings.changed", "db.restored",
 ];
 
 export const DELAYS = [1000, 2000, 5000, 10000, 30000];

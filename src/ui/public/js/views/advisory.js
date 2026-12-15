@@ -85,6 +85,8 @@ function view(a, ctx) {
       ),
     );
 
+  if (a.cveData?.length) out.push(cveDataBlock(a, L));
+
   if (a.details) out.push(h("section", { class: "section", "aria-labelledby": "adv-desc" }, sectionHead(t("adv.description"), [], "adv-desc"), quote(a.details, { source: a.id, max: 700 })));
 
   out.push(
@@ -134,7 +136,42 @@ function scoreBlock(a, cve, L) {
           dl(v.metrics.map((m) => [metricName(m.key), metricValue(m.key, m.value)])),
         )
       : null,
+    a.enriched?.cvss || a.enriched?.severity ? h("p", { class: "small muted", text: t("adv.enrichedScore", { feed: feedName(a.enriched.cvss || a.enriched.severity) }) }) : null,
     cve ? h("p", { class: "small" }, extLink(nvdUrl(cve), t("adv.nvd"))) : null,
+  );
+}
+
+/** @param {string} feedId */
+function feedName(feedId) {
+  return feedId === "nvd" ? "NVD" : t("adv.cveListName");
+}
+
+/**
+ * CVE-level data of the optional NVD and CVE List feeds: scores, CWE and state per CVE id, with the notice each
+ * source asks for. The summary is publisher text, shown as an untrusted quote.
+ * @param {any} a @param {string} L
+ */
+function cveDataBlock(a, L) {
+  const feeds = [...new Set(a.cveData.map((/** @type {any} */ c) => c.feedId))];
+  return h(
+    "section",
+    { class: "section", "aria-labelledby": "adv-cvedata" },
+    sectionHead(t("adv.cveData"), [], "adv-cvedata"),
+    a.enriched?.cwe ? h("p", { class: "small muted", text: t("adv.enrichedCwe", { feed: feedName(a.enriched.cwe) }) }) : null,
+    table({
+      caption: t("adv.cveData"),
+      columns: [
+        { label: t("adv.cveDataId"), cls: "mono", render: (/** @type {any} */ c) => c.cveId },
+        { label: t("adv.cveDataFeed"), render: (/** @type {any} */ c) => [feedName(c.feedId), c.state ? h("span", { class: "subtle", text: " " + c.state }) : null] },
+        { label: t("adv.cveDataScores"), cls: "mono", render: (/** @type {any} */ c) => [c.cvss3Score !== null ? "CVSS 3 " + fmtNumber(c.cvss3Score, L, { minimumFractionDigits: 1 }) : null, c.cvss3Score !== null && c.cvss4Score !== null ? h("br") : null, c.cvss4Score !== null ? "CVSS 4 " + fmtNumber(c.cvss4Score, L, { minimumFractionDigits: 1 }) : null, c.cvss3Score === null && c.cvss4Score === null ? h("span", { class: "subtle", text: t("adv.cveDataNoScore") }) : null] },
+        { label: t("adv.cwe"), cls: "mono", render: (/** @type {any} */ c) => c.cwe.join(", ") },
+        { label: t("adv.cveDataModified"), render: (/** @type {any} */ c) => (c.modified ? fmtDate(c.modified, L) : "") },
+      ],
+      rows: a.cveData,
+    }),
+    ...a.cveData.filter((/** @type {any} */ c) => c.summary).slice(0, 2).map((/** @type {any} */ c) => quote(c.summary, { source: c.cveId, max: 300 })),
+    feeds.includes("nvd") ? h("p", { class: "small muted", text: t("sources.notice.nvd") }) : null,
+    feeds.includes("cvelist") ? h("p", { class: "small muted", text: t("sources.notice.cve") }) : null,
   );
 }
 

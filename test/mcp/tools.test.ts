@@ -16,8 +16,8 @@ afterAll(async () => {
   await r.stop();
 });
 
-const ORDER = ["check_packages", "scan_project", "project_status", "list_findings", "search_advisories", "get_advisory", "check_technology", "check_config", "set_guidelines", "system_scan", "czujka_status"];
-const WRITES = new Set(["scan_project", "set_guidelines", "system_scan"]);
+const ORDER = ["check_packages", "scan_project", "project_status", "list_findings", "search_advisories", "get_advisory", "check_technology", "check_config", "set_guidelines", "system_scan", "czujka_status", "list_orders", "claim_order", "complete_order"];
+const WRITES = new Set(["scan_project", "set_guidelines", "system_scan", "claim_order", "complete_order"]);
 
 let toolDefs: any[] = [];
 async function call(name: string, args: Record<string, unknown>, id: number | string = name) {
@@ -92,6 +92,21 @@ describe("tools/call: every tool", () => {
     expect(text).toContain("https://github.com/advisories/");
   });
 
+  test("check_packages: a look-alike name is a hint, never a verdict; a private name is withheld", async () => {
+    const res = okFor("check_packages", await call("check_packages", { packages: [{ ecosystem: "npm", name: "crossenv", version: "1.0.0" }, { ecosystem: "npm", name: "@acmee/billing-core", version: "1.0.0" }] }, "look"));
+    const s = res.structuredContent;
+    expect(s.verdict).toBe("clean");
+    expect(s.packages[0].lookalike).toEqual({ name: "cross-env", rule: "separator", distance: 0, withheld: false });
+    expect(s.packages[0].codes).toEqual([{ code: "name.lookalike", meaning: expect.stringContaining("typosquatting") }]);
+    expect(s.packages[1].lookalike).toEqual({ name: null, rule: "edit", distance: 1, withheld: true });
+    const text = res.content[0]!.text;
+    expect(text).toContain("- OK npm crossenv@1.0.0");
+    expect(text).toContain("Name close to cross-env: confirm this is the package you meant.");
+    expect(text).toContain("used in the user's other projects");
+    expect(text).not.toContain("@acme/");
+    expect(JSON.stringify(s)).not.toContain("@acme/");
+  });
+
   test("scan_project registers an unknown folder and returns the commit gate", async () => {
     const res = okFor("scan_project", await call("scan_project", { path: r.fx.projectDir, exposure: "internet" }));
     expect(res.structuredContent.blocked).toBe(true);
@@ -110,7 +125,7 @@ describe("tools/call: every tool", () => {
     const byId = okFor("project_status", await call("project_status", { project: "prj_demo00000001" }));
     expect(byId.structuredContent.top.map((f: { ref: string }) => f.ref)).toContain("GHSA-low0-low0-low0");
     const p = r.fx.projects.get("prj_demo00000001")!;
-    r.fx.projects.set(p.id, { ...p, guidelines: { minSeverity: "high" } });
+    r.fx.projects.set(p.id, { ...p, guidelines: { minSeverity: "high", reviewBy: { minSeverity: "2027-01-31" } } });
     const byPath = okFor("project_status", await call("project_status", { project: r.fx.projectDir }, "p2"));
     expect(byPath.structuredContent.top.map((f: { ref: string }) => f.ref)).not.toContain("GHSA-low0-low0-low0");
     expect(byPath.structuredContent.hiddenBelowMinSeverity).toBe(1);

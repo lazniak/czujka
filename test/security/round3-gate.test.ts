@@ -152,7 +152,9 @@ describe("T-01: the folder around a registered project", () => {
     expect(fresh.structuredContent.blocked).toBe(true); // express is P1 in svc now
     writeLock(svc, { lodash: "4.17.21" });
     await m.call("scan_project", { path: A });
-    expect((await m.call("project_status", { project: A })).structuredContent.blocked).toBe(false);
+    // the reasons, not only the flag, so a failure says which gate stayed closed
+    const clean = (await m.call("project_status", { project: A })).structuredContent;
+    expect({ blocked: clean.blocked, blockReasons: clean.blockReasons }).toEqual({ blocked: false, blockReasons: [] });
     mkdirSync(join(svc, "web"));
     writeLock(join(svc, "web"), { express: "4.0.0" });
     utimesSync(svc, later, later);
@@ -225,21 +227,23 @@ describe("T-08: a folder that holds the home folder, and paths through REST and 
   const home = homedir();
   const above = dirname(home);
   const root = parse(home).root;
+  // A home folder right under the root (/root in a CI container) has the root above it: that answer is path_forbidden.
+  const aboveCode = above === root ? "project.path_forbidden" : "project.path_contains_home";
 
   test("MCP, engine and REST refuse the folder above the home folder and the drive root", async () => {
     if (above === home) return;
     const viaMcp = await m.call("scan_project", { path: above });
-    expect(code(viaMcp)).toBe("project.path_contains_home");
+    expect(code(viaMcp)).toBe(aboveCode);
     expect(code(await m.call("scan_project", { path: root }))).toBe("project.path_forbidden");
     expect(code(await m.call("scan_project", { path: home }))).toBe("project.path_forbidden");
-    expect(errCode(() => m.modules.engine.registerProject({ path: above, kind: "repo" }, "cli"))).toBe("project.path_contains_home");
+    expect(errCode(() => m.modules.engine.registerProject({ path: above, kind: "repo" }, "cli"))).toBe(aboveCode);
     expect(errCode(() => m.modules.engine.registerProject({ path: root, kind: "repo" }, "cli"))).toBe("project.path_forbidden");
     const srv = createHttpServer(m.modules, createMcp(m.modules), { port: 0, prepareCacheDir: async (dir) => ({ ok: true, real: dir, actions: [] }) });
     try {
       const token = (await Bun.file(m.modules.core.paths.tokenFile).text()).trim();
       const res = await fetch(`${srv.url}/api/v1/projects`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Czujka": "1" }, body: JSON.stringify({ path: above, kind: "repo" }) });
       expect(res.status).toBe(400);
-      expect(((await res.json()) as any).error.code).toBe("project.path_contains_home");
+      expect(((await res.json()) as any).error.code).toBe(aboveCode);
     } finally {
       await srv.stop();
     }
@@ -262,13 +266,14 @@ describe("T-08: a folder that holds the home folder, and paths through REST and 
       expect(reg.status).toBe(400);
       expect(((await reg.json()) as any).error.code).toBe("path.not_local");
       expect(errCode(() => m.modules.engine.registerProject({ path: repo, kind: "repo" }, "cli"))).toBe("path.not_local");
-      // a registered project whose drive turns into a share: the stored spelling is found without the disk, any
-      // other spelling would need the disk and finds nothing; a scan fails closed
+      // a registered project whose drive turns into a share: the stored spelling (in any letter case, V-02) is found
+      // by its text without the disk, any other spelling would need the disk and finds nothing; a scan fails closed
       setDriveTypesForTest(() => 3);
       const p = m.modules.engine.registerProject({ path: repo, kind: "repo" }, "cli");
       setDriveTypesForTest((l) => (l === letter ? 4 : 3));
       expect(m.modules.engine.getProject(repo).project.id).toBe(p.id);
-      expect(errCode(() => m.modules.engine.getProject(repo.toUpperCase()))).toBe("project.not_found");
+      expect(m.modules.engine.getProject(repo.toUpperCase()).project.id).toBe(p.id);
+      expect(errCode(() => m.modules.engine.getProject(join(repo, "x", "..") + "\\."))).toBe("project.not_found");
       const sum = await m.modules.engine.scanProject(p.id, "cli");
       expect(sum.status).toBe("error");
       expect(m.modules.engine.getProject(p.id).blocked).toBe(true);

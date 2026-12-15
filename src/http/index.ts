@@ -129,7 +129,9 @@ export function createHttpServer(modules: Modules, mcp: McpModule, opts: HttpSer
   let allowedHosts = new Set<string>();
   let allowedOrigins = new Set<string>();
 
-  // Security log with a per-code rate limit, so a flood cannot fill the audit log.
+  // Security log with a per-code rate limit, so a flood cannot fill the audit log. V-14: the rows have the author
+  // "http" (whoever sent the request), a bucket of their own in pruneEvents, so a flood of refused requests never
+  // pushes integrity events (feed.cache_tampered, auth.token_foreign_owner) out of the log.
   const secLog = new Map<string, { start: number; count: number; suppressed: number }>();
   function securityEvent(code: string, req: Request, url: URL, extra: Record<string, unknown> = {}): void {
     securityLog(code, { method: req.method, path: url.pathname.slice(0, 200), ...extra });
@@ -141,7 +143,7 @@ export function createHttpServer(modules: Modules, mcp: McpModule, opts: HttpSer
     if (!s || t - s.start >= 60_000) {
       if (s && s.suppressed) {
         try {
-          logEvent(core.db, "security", "security.suppressed", { code, count: s.suppressed }, { level: "warn", actor: "daemon" });
+          logEvent(core.db, "security", "security.suppressed", { code, count: s.suppressed }, { level: "warn", actor: "http" });
         } catch {
           // audit log unavailable
         }
@@ -155,7 +157,7 @@ export function createHttpServer(modules: Modules, mcp: McpModule, opts: HttpSer
     }
     s.count++;
     try {
-      logEvent(core.db, "security", code, data, { level: "warn", actor: "daemon" });
+      logEvent(core.db, "security", code, data, { level: "warn", actor: "http" });
     } catch {
       // audit log unavailable
     }
@@ -426,7 +428,13 @@ export function createHttpServer(modules: Modules, mcp: McpModule, opts: HttpSer
   }
 
   async function handle(req: Request, server: Server<unknown>): Promise<Response> {
-    const url = new URL(req.url);
+    let url: URL;
+    try {
+      url = new URL(req.url);
+    } catch {
+      // V-15: an empty or broken Host header makes no URL; refused as a wrong host (421), never a 500 with a stack
+      return reject("asset", 421, "security.host_rejected", req, new URL("http://invalid/"), { host: (req.headers.get("host") ?? "").slice(0, 100) });
+    }
     const path = url.pathname;
     const area: Area = path === "/mcp" ? "mcp" : path === "/api" || path.startsWith("/api/") ? "api" : path === "/login" ? "login" : "asset";
 
