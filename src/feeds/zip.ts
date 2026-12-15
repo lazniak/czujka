@@ -378,7 +378,7 @@ export class ZipReader {
   /**
    * The layout check (V-19), a step generator run in slices by runSliced, so an archive of a million entries never
    * holds the event loop for longer than one slice. Per entry: the name (zip.bad_name: empty, longer than
-   * MAX_NAME_BYTES, NUL, absolute, drive letter, a colon as in an NTFS alternate stream, a ".." segment), the data
+   * MAX_NAME_BYTES, NUL, absolute, drive letter, a ".." segment; see badName about colons), the data
    * inside the file and before the central directory (zip.data_out_of_bounds), the compression ratio (zip.bad_ratio)
    * and the running sum of declared sizes against the class (zip.total_too_large). Across entries: no two local
    * entries overlap (zip.overlapping_entries, the "overlapping files" bomb) and no name occurs twice
@@ -509,6 +509,8 @@ function parseCentral(cd: Buffer, p: number, i: number, out: CentralFields): Cen
 /**
  * Why an entry name is refused, or null. Checked on the raw bytes as latin1: a UTF-8 sequence never holds a byte
  * below 0x80, so "/", "\", ":", "." and NUL are found exactly whatever the encoding flag says.
+ * A colon elsewhere than in a drive letter is allowed: AlmaLinux, Red Hat and Rocky Linux name every record after its
+ * advisory ("RHSA-2019:0975.json"). An entry name is never used as a path on disk (extractTo takes its own target).
  */
 function badName(b: Buffer, start: number, len: number): string | null {
   if (len === 0) return "empty";
@@ -518,17 +520,15 @@ function badName(b: Buffer, start: number, len: number): string | null {
   if (first === 0x2f || first === 0x5c) return "absolute";
   if (len >= 2 && b[start + 1] === 0x3a && ((first | 0x20) >= 0x61 && (first | 0x20) <= 0x7a)) return "drive";
   let segStart = start;
-  let stream = false;
   for (let i = start; i <= end; i++) {
     const c = i < end ? b[i]! : 0x2f;
     if (c === 0) return "nul";
-    if (c === 0x3a) stream = true;
     if (c === 0x2f || c === 0x5c) {
       if (i - segStart === 2 && b[segStart] === 0x2e && b[segStart + 1] === 0x2e) return "traversal";
       segStart = i + 1;
     }
   }
-  return stream ? "stream" : null;
+  return null;
 }
 
 /** A 53-bit hash of a name (FNV-1a and a multiplicative hash, 32 and 21 bits), exact as a float64; allocates nothing. */

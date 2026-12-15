@@ -49,7 +49,7 @@ test("names with a folder are flagged, not trusted", async () => {
   z.close();
 });
 
-test("V-19: a traversal, absolute, drive, stream, NUL, empty or overlong name refuses the whole archive", async () => {
+test("V-19: a traversal, absolute, drive, NUL, empty or overlong name refuses the whole archive", async () => {
   const cases: Array<[string, string]> = [
     ["../evil.json", "traversal"],
     ["a/../../evil.json", "traversal"],
@@ -58,7 +58,6 @@ test("V-19: a traversal, absolute, drive, stream, NUL, empty or overlong name re
     ["\\x.json", "absolute"],
     ["C:x.json", "drive"],
     ["c:/x.json", "drive"],
-    ["a.json:evil", "stream"],
     ["a\0.json", "nul"],
     ["", "empty"],
     ["n".repeat(1025), "long"],
@@ -72,9 +71,9 @@ test("V-19: a traversal, absolute, drive, stream, NUL, empty or overlong name re
     }
     expect(err instanceof ZipError ? `${err.code}:${err.detail.reason}` : String(err)).toBe(`zip.bad_name:${reason}`);
   }
-  // dots that are not a ".." segment are fine
-  const ok = await ZipReader.open(write(buildZip([{ name: "a..b.json", data: "{}" }, { name: "..a/b.json", data: "{}" }, { name: "x.json", data: "{}" }])));
-  expect(ok.entryCount).toBe(3);
+  // dots that are not a ".." segment are fine, and so is the colon of a Linux advisory id
+  const ok = await ZipReader.open(write(buildZip([{ name: "a..b.json", data: "{}" }, { name: "..a/b.json", data: "{}" }, { name: "x.json", data: "{}" }, { name: "RHSA-2019:0975.json", data: "{}" }])));
+  expect(ok.entryCount).toBe(4);
   ok.close();
 });
 

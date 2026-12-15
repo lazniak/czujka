@@ -154,6 +154,15 @@ test("OSV: a name leading out of the archive refuses the whole archive (V-19)", 
   expect(n("SELECT count(*) n FROM advisory WHERE id IN ('GHSA-good-good-good','GHSA-esc1-esc1-esc1')")).toBe(0);
 });
 
+test("OSV: Red Hat, AlmaLinux and Rocky Linux archives load, their record names hold a colon", async () => {
+  for (const [eco, id] of [["Red Hat", "RHSA-2019:0975"], ["AlmaLinux", "ALSA-2019:0973"], ["Rocky Linux", "RLSA-2019:0975"]] as const) {
+    net.set(`${OSV_BASE}/${encodeURIComponent(eco)}/all.zip`, { body: buildZip([{ name: `${id}.json`, data: JSON.stringify(rec(id)) }]) });
+    const r = await feeds.update(`osv:${eco}`, { force: true });
+    expect([eco, r.outcome, r.errorCode ?? null]).toEqual([eco, "updated", null]);
+    expect(n(`SELECT count(*) n FROM advisory WHERE id = '${id}'`)).toBe(1);
+  }
+});
+
 test("OSV: invalid records are skipped and counted; names with a folder in the archive are ignored", async () => {
   const zip = buildZip([
     { name: "GHSA-good-good-good.json", data: JSON.stringify(rec("GHSA-good-good-good")) },
